@@ -14,7 +14,7 @@ The shared conventions, files and checks of the Zebrunner MCloud repositories: [
 | `.mcloud-conventions` | in every repository: the checksums of its shared files and blocks; `make lint` fails when one of them is changed there |
 | `.github/workflows/lint.yml` | the reusable `lint` job of the repositories: `uses: zebrunner/mcloud-conventions/.github/workflows/lint.yml@v1` |
 | `.github/actions/ecr-public-login` | the login of the jobs that pull from public.ecr.aws: `uses: zebrunner/mcloud-conventions/.github/actions/ecr-public-login@v1`, see [The login to public.ecr.aws](#the-login-to-publicecraws) |
-| `.github/workflows/docker-publish.yml` | the reusable `publish` job of the images: the image of every merge into `develop` to public.ecr.aws, `uses: zebrunner/mcloud-conventions/.github/workflows/docker-publish.yml@v1`, see [The push to public.ecr.aws](#the-push-to-publicecraws) |
+| `.github/workflows/docker-publish.yml` | the reusable `publish` job of the images: the image of every merge into `develop` to public.ecr.aws, `uses: zebrunner/mcloud-conventions/.github/workflows/docker-publish.yml@v1`, with the push role of the repository, see [The push to public.ecr.aws](#the-push-to-publicecraws) |
 
 ## Change a convention or a shared file
 
@@ -33,7 +33,7 @@ The AWS side, IAM in the console:
 1. Identity providers, Add provider: OpenID Connect, URL `https://token.actions.githubusercontent.com`, audience `sts.amazonaws.com`.
 2. Policies, Create policy `ecr-public-pull`: `ecr-public:GetAuthorizationToken` and `sts:GetServiceBearerToken` on `*`, nothing else, so the role can only pull the public images.
 3. Roles, Create role `github-actions-ecr-public-pull`: Web identity, the provider above, audience `sts.amazonaws.com`, GitHub organization `zebrunner`, the policy `ecr-public-pull`.
-4. The role, Trust relationships, Edit trust policy: `token.actions.githubusercontent.com:sub` allows both `repo:zebrunner/*` and `repo:zebrunner@59013197/*`. GitHub gives some repositories (mcloud-conventions, mcloud-ios-connector) the immutable subject with the ids of the organization and the repository, `repo:zebrunner@59013197/mcloud-conventions@1419980015:...`; `gh api repos/zebrunner/<repository>/actions/oidc/customization/sub` shows the prefix of a repository.
+4. The role, Trust relationships, Edit trust policy: `token.actions.githubusercontent.com:sub` allows both `repo:zebrunner/*` and `repo:zebrunner@59013197/*`. GitHub gives some repositories (mcloud-conventions, mcloud-ios-connector, mcloud-dummy, mcloud-mdm) the immutable subject with the ids of the organization and the repository, `repo:zebrunner@59013197/mcloud-conventions@1419980015:...`; `gh api repos/zebrunner/<repository>/actions/oidc/customization/sub` shows the prefix of a repository.
 
 Its ARN is the default `role` of the action; another role is given with `with: role: <ARN>`.
 
@@ -41,9 +41,40 @@ Its ARN is the default `role` of the action; another role is given with `with: r
 
 The `publish` job of the images (`.github/workflows/docker-publish.yml`) runs after all the other jobs of CI of a merge into `develop`: each platform of `PLATFORMS` of the `Makefile` of the repository is built by `make push` on a runner of its own (`linux/amd64` on `ubuntu-latest`, `linux/arm64` on `ubuntu-24.04-arm`, free for the public repositories, another platform with QEMU) and pushed by digest, with the cache of GitHub Actions per platform (`PUSH_OUTPUT` and `PUSH_CACHE` of CONVENTIONS.md#makefile; a `Makefile` without `PUSH_OUTPUT` fails the job). The platforms are merged into `public.ecr.aws/zebrunner/<repository>:<version>-develop-<sha>`, `<version>` is the file `VERSION` of the repository (CONVENTIONS.md#versions), `<sha>` the first 7 characters of the commit. Then `<version>-develop-latest` is moved to it (retried for up to 150 s: ECR Public serves a manifest just pushed seconds later), only while the commit is the head of `develop`: the merges of a repository run one at a time, a slower run of an older commit does not take the tag back. The pull requests do not push anything.
 
-The AWS side, IAM in the console, with the provider of [The login to public.ecr.aws](#the-login-to-publicecraws):
+Every repository of an image pushes with a role of its own, `github-actions-ecr-push-<repository>`: its trust policy takes only the jobs of this workflow at `v1` run for the `develop` branch of that repository, and its policy allows the push to the repository of its image only. A job of another workflow (a copy of this one included), of another branch or of another repository is refused, and a repository cannot push the image of another one. The workflow derives the ARN from the name of the repository (`with: role: <ARN>` gives another one).
 
-1. Policies, Create policy `ecr-public-push`, JSON:
+The AWS side (the account `659932254483`), with the provider of [The login to public.ecr.aws](#the-login-to-publicecraws); the claims of GitHub other than `sub` are condition keys of AWS STS for the trust policies (`job_workflow_ref`, `repository_id`, `repository_owner_id`, `ref`):
+
+1. ECR Public (us-east-1), Repositories: every image has its repository, named as the GitHub repository (e.g. `mcloud-dummy`, without `zebrunner/`: it is the alias of the registry, `public.ecr.aws/zebrunner/<repository>`); a push to a missing one fails, create it first.
+2. IAM, Roles, Create role `github-actions-ecr-push-<repository>` (Custom trust policy) with the trust policy below: `<id>` is the id of the GitHub repository (`gh api repos/zebrunner/<repository> --jq .id`), `59013197` the id of the organization. Both forms of the subject are allowed: GitHub gives some repositories the immutable one with the ids (see the pull role). `job_workflow_ref` is this workflow at the tag `v1`; `v2` is another trust policy (the change of the trust comes first).
+
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [
+       {
+         "Effect": "Allow",
+         "Principal": {"Federated": "arn:aws:iam::659932254483:oidc-provider/token.actions.githubusercontent.com"},
+         "Action": "sts:AssumeRoleWithWebIdentity",
+         "Condition": {
+           "StringEquals": {
+             "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+             "token.actions.githubusercontent.com:sub": [
+               "repo:zebrunner/<repository>:ref:refs/heads/develop",
+               "repo:zebrunner@59013197/<repository>@<id>:ref:refs/heads/develop"
+             ],
+             "token.actions.githubusercontent.com:repository_id": "<id>",
+             "token.actions.githubusercontent.com:repository_owner_id": "59013197",
+             "token.actions.githubusercontent.com:ref": "refs/heads/develop",
+             "token.actions.githubusercontent.com:job_workflow_ref": "zebrunner/mcloud-conventions/.github/workflows/docker-publish.yml@refs/tags/v1"
+           }
+         }
+       }
+     ]
+   }
+   ```
+
+3. The role, Permissions, Create inline policy `ecr-push-<repository>`, JSON: the token of ECR Public and the push to the repository of the image, nothing else.
 
    ```json
    {
@@ -63,40 +94,15 @@ The AWS side, IAM in the console, with the provider of [The login to public.ecr.
            "ecr-public:CompleteLayerUpload",
            "ecr-public:PutImage"
          ],
-         "Resource": "arn:aws:ecr-public::659932254483:repository/*"
+         "Resource": "arn:aws:ecr-public::659932254483:repository/<repository>"
        }
      ]
    }
    ```
 
-2. Roles, Create role `github-actions-ecr-public-push`: Web identity, the provider `token.actions.githubusercontent.com`, audience `sts.amazonaws.com`, the policy `ecr-public-push`.
-3. The role, Trust relationships, Edit trust policy: only the `develop` branch of the organization, both forms of the subject (see the pull role):
+4. Here, Settings, Rules, Rulesets, New tag ruleset: the tags `v*`, Restrict updates and Restrict deletions, the maintainers in the bypass list. The tag `v1` decides what the roles trust, so only the maintainers move it.
 
-   ```json
-   {
-     "Version": "2012-10-17",
-     "Statement": [
-       {
-         "Effect": "Allow",
-         "Principal": {"Federated": "arn:aws:iam::659932254483:oidc-provider/token.actions.githubusercontent.com"},
-         "Action": "sts:AssumeRoleWithWebIdentity",
-         "Condition": {
-           "StringEquals": {"token.actions.githubusercontent.com:aud": "sts.amazonaws.com"},
-           "StringLike": {
-             "token.actions.githubusercontent.com:sub": [
-               "repo:zebrunner/*:ref:refs/heads/develop",
-               "repo:zebrunner@59013197/*:ref:refs/heads/develop"
-             ]
-           }
-         }
-       }
-     ]
-   }
-   ```
-
-4. ECR Public (us-east-1), Repositories: every image has its repository, named as the GitHub repository (e.g. `mcloud-dummy`, without `zebrunner/`: it is the alias of the registry, `public.ecr.aws/zebrunner/<repository>`); a push to a missing one fails, create it first.
-
-Its ARN is the default `role` of the workflow; another role is given with `with: role: <ARN>`, another repository of the image with `with: image-repo: <repository>`.
+The migration from the shared role `github-actions-ecr-public-push` (the explicit list of the repositories in its trust policy and in its policy `ecr-public-push`): the workflow tries the role of the repository first and the shared one (`fallback-role`) when it is refused, with a warning in the run. Once every repository has pushed with its own role (no warning), the shared role is removed and `fallback-role` is dropped here.
 
 ## The access of the sync
 

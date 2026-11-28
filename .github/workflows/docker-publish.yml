@@ -15,8 +15,10 @@
 # PUSH_OUTPUT is refused (CONVENTIONS.md#makefile). The tag <version>-<branch>-latest is moved to the image
 # only while the commit is still the head of the branch, so a slower run of an older commit does not take it back; the
 # merge and the copy are retried while ECR Public does not serve the pushed manifests yet (tests/docker_publish_test.sh).
-# The login uses the push role of README.md#the-push-to-publicecraws. The tag v1 is moved to a compatible change of this
-# workflow, an incompatible one gets v2 (README.md).
+# The login uses the push role of the repository, github-actions-ecr-push-<the name of the GitHub repository>: it can push
+# only the image of its repository and only from this workflow at v1 on develop (README.md#the-push-to-publicecraws). The
+# shared role github-actions-ecr-public-push of before is tried when the role of the repository is refused, until the
+# migration is over. The tag v1 is moved to a compatible change of this workflow, an incompatible one gets v2 (README.md).
 name: docker-publish
 
 on:
@@ -27,7 +29,15 @@ on:
         type: string
         default: ""
       role:
-        description: the IAM role that pushes to public.ecr.aws
+        description: >-
+          the IAM role that pushes to public.ecr.aws, arn:aws:iam::659932254483:role/github-actions-ecr-push-<the name of
+          the GitHub repository> by default
+        type: string
+        default: ""
+      fallback-role:
+        description: >-
+          the shared push role of before, tried when the role is refused (the migration to the roles of the
+          repositories, README.md); empty: no fallback
         type: string
         default: arn:aws:iam::659932254483:role/github-actions-ecr-public-push
       timeout-minutes:
@@ -56,6 +66,7 @@ jobs:
       image: ${{ steps.tags.outputs.image }}
       platforms: ${{ steps.tags.outputs.platforms }}
       matrix: ${{ steps.tags.outputs.matrix }}
+      role: ${{ steps.role.outputs.role }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -106,6 +117,26 @@ jobs:
             echo "platforms=${platforms}"
             echo "matrix=${matrix}"
           } >> "$GITHUB_OUTPUT"
+      - name: The push role
+        id: role
+        env:
+          ROLE: ${{ inputs.role }}
+          FALLBACK_ROLE: ${{ inputs.fallback-role }}
+        run: |
+          # the role of the repository trusts only this workflow at v1 on develop of the repository, and its policy allows
+          # only the push to the image of the repository (README.md#the-push-to-publicecraws)
+          name="${GITHUB_REPOSITORY#*/}"
+          role="${ROLE:-arn:aws:iam::659932254483:role/github-actions-ecr-push-${name}}"
+          arn='^arn:aws:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_-]{1,64}$'
+          if [[ ! "$role" =~ $arn ]]; then
+            echo "::error title=docker-publish::the push role is not the ARN of an IAM role (a name up to 64 characters): '${role}'"
+            exit 1
+          fi
+          if [[ -n "$FALLBACK_ROLE" && ! "$FALLBACK_ROLE" =~ $arn ]]; then
+            echo "::error title=docker-publish::fallback-role is not the ARN of an IAM role: '${FALLBACK_ROLE}'"
+            exit 1
+          fi
+          echo "role=${role}" >> "$GITHUB_OUTPUT"
 
   build:
     name: build ${{ matrix.platform }}
@@ -126,14 +157,32 @@ jobs:
         if: matrix.qemu
       - name: AWS credentials of the push role
         id: aws
+        # the shared role of before is tried when the role of the repository is refused (fallback-role)
+        continue-on-error: ${{ inputs.fallback-role != '' }}
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
-          role-to-assume: ${{ inputs.role }}
+          role-to-assume: ${{ needs.prepare.outputs.role }}
           # the tokens of ECR Public are issued in us-east-1 only
           aws-region: us-east-1
           output-env-credentials: false
           output-credentials: true
           retry-max-attempts: 3
+      - name: AWS credentials of the fallback role
+        id: aws-fallback
+        if: steps.aws.outcome == 'failure' && inputs.fallback-role != ''
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ inputs.fallback-role }}
+          aws-region: us-east-1
+          output-env-credentials: false
+          output-credentials: true
+          retry-max-attempts: 3
+      - name: Report the fallback role
+        if: steps.aws-fallback.outcome == 'success'
+        env:
+          ROLE: ${{ needs.prepare.outputs.role }}
+          FALLBACK_ROLE: ${{ inputs.fallback-role }}
+        run: echo "::warning title=docker-publish::${ROLE} is refused, ${FALLBACK_ROLE} pushes the image (README.md#the-push-to-publicecraws)"
       # the AWS credentials are given to the login step only, the build does not get them
       - name: Log in to public.ecr.aws
         uses: aws-actions/amazon-ecr-login@03f1aad4c6c7ffd436567f42f9384779290529bd # v2.1.7
@@ -141,9 +190,9 @@ jobs:
           registry-type: public
         env:
           AWS_REGION: us-east-1
-          AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
-          AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
-          AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
+          AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id || steps.aws-fallback.outputs.aws-access-key-id }}
+          AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key || steps.aws-fallback.outputs.aws-secret-access-key }}
+          AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token || steps.aws-fallback.outputs.aws-session-token }}
       # the cache of GitHub Actions (type=gha of PUSH_CACHE) needs the runtime token of the runner in the environment
       - uses: crazy-max/ghaction-github-runtime@04d248b84655b509d8c44dc1d6f990c879747487 # v4.0.0
       - name: Build and push the image (make push)
@@ -194,22 +243,41 @@ jobs:
           persist-credentials: false
       - name: AWS credentials of the push role
         id: aws
+        # the shared role of before is tried when the role of the repository is refused (fallback-role)
+        continue-on-error: ${{ inputs.fallback-role != '' }}
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
-          role-to-assume: ${{ inputs.role }}
+          role-to-assume: ${{ needs.prepare.outputs.role }}
+          # the tokens of ECR Public are issued in us-east-1 only
           aws-region: us-east-1
           output-env-credentials: false
           output-credentials: true
           retry-max-attempts: 3
+      - name: AWS credentials of the fallback role
+        id: aws-fallback
+        if: steps.aws.outcome == 'failure' && inputs.fallback-role != ''
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ inputs.fallback-role }}
+          aws-region: us-east-1
+          output-env-credentials: false
+          output-credentials: true
+          retry-max-attempts: 3
+      - name: Report the fallback role
+        if: steps.aws-fallback.outcome == 'success'
+        env:
+          ROLE: ${{ needs.prepare.outputs.role }}
+          FALLBACK_ROLE: ${{ inputs.fallback-role }}
+        run: echo "::warning title=docker-publish::${ROLE} is refused, ${FALLBACK_ROLE} pushes the image (README.md#the-push-to-publicecraws)"
       - name: Log in to public.ecr.aws
         uses: aws-actions/amazon-ecr-login@03f1aad4c6c7ffd436567f42f9384779290529bd # v2.1.7
         with:
           registry-type: public
         env:
           AWS_REGION: us-east-1
-          AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
-          AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
-          AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
+          AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id || steps.aws-fallback.outputs.aws-access-key-id }}
+          AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key || steps.aws-fallback.outputs.aws-secret-access-key }}
+          AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token || steps.aws-fallback.outputs.aws-session-token }}
       - uses: actions/download-artifact@v8
         with:
           pattern: docker-publish-digest-*
