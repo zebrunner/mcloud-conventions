@@ -1,6 +1,6 @@
 #!/bin/bash
 # Tests of the scripts of .github/workflows/docker-publish.yml, run with make, git, docker and sleep stubs: the tags and
-# the platforms of the image from VERSION and the Makefile, the push of a platform by digest (make push), the merge of
+# the platforms of the image from VERSION and the Makefile, the push role of the repository, the push of a platform by digest (make push), the merge of
 # the platforms, the move of the latest tag (the copy of the manifest is retried while ECR Public does not serve it yet,
 # the tag is left to a newer commit of the branch).
 source "$(dirname "$0")/lib.sh"
@@ -18,6 +18,7 @@ with open(".github/workflows/docker-publish.yml") as file:
     jobs = yaml.safe_load(file)["jobs"]
 for job, name, script in [
     ("prepare", "The tags and the platforms of the image", "tags"),
+    ("prepare", "The push role", "role"),
     ("build", "Build and push the image (make push)", "push"),
     ("publish", "Merge the platforms into the image", "merge"),
     ("publish", "Move the latest tag of the branch", "latest"),
@@ -100,6 +101,32 @@ echo 3.1-rc > "${WORK}/project/VERSION"
 out="$(tags)"
 check "a VERSION that is not a release: the step fails" "1" "$?"
 check_contains "a VERSION that is not a release: the error" "VERSION is the release in work, e.g. 3.1: '3.1-rc'" "$out"
+
+# role <env...>: the step of the push role, the inputs role and fallback-role of the defaults
+role() {
+  run role ROLE= FALLBACK_ROLE=arn:aws:iam::659932254483:role/github-actions-ecr-public-push "$@"
+}
+
+section "the push role"
+out="$(role GITHUB_REPOSITORY=zebrunner/mcloud-android-connector)"
+check "the step succeeds" "0" "$?"
+check "the role of the repository" "arn:aws:iam::659932254483:role/github-actions-ecr-push-mcloud-android-connector" \
+  "$(output role)"
+role ROLE=arn:aws:iam::123456789012:role/other > /dev/null
+check "the input role" "arn:aws:iam::123456789012:role/other" "$(output role)"
+role FALLBACK_ROLE= > /dev/null
+check "no fallback role" "arn:aws:iam::659932254483:role/github-actions-ecr-push-x" "$(output role)"
+out="$(role GITHUB_REPOSITORY=zebrunner/a-name-of-a-repository-longer-than-forty-chars)"
+check "a role name longer than 64 characters: the step fails" "1" "$?"
+check_contains "a role name longer than 64 characters: the error" \
+  "::error title=docker-publish::the push role is not the ARN of an IAM role (a name up to 64 characters)" "$out"
+check "a role name longer than 64 characters: no outputs" "" "$(cat "${WORK}/output")"
+out="$(role ROLE='arn:aws:iam::659932254483:role/x y')"
+check "an input role that is not an ARN: the step fails" "1" "$?"
+out="$(role FALLBACK_ROLE=github-actions-ecr-public-push)"
+check "a fallback role that is not an ARN: the step fails" "1" "$?"
+check_contains "a fallback role that is not an ARN: the error" \
+  "::error title=docker-publish::fallback-role is not the ARN of an IAM role: 'github-actions-ecr-public-push'" "$out"
 
 section "the platforms of a Makefile with PUSH_OUTPUT"
 project linux/amd64,linux/arm64
