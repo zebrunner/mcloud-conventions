@@ -1,0 +1,92 @@
+---
+# The private values job of the repositories: no value of the private list in the files, the messages of the commits,
+# the branch, the title and the description of a pull request. The list is the secret MCLOUD_PRIVATE_PATTERNS of the
+# repository (an extended regular expression of grep -E per line, # comments); the job names the places only, never a
+# value (README.md#the-private-values).
+#   jobs:
+#     private-values:
+#       uses: zebrunner/mcloud-conventions/.github/workflows/private-values.yml@v1
+#       secrets:
+#         patterns: ${{ secrets.MCLOUD_PRIVATE_PATTERNS }}
+# The tag v1 is moved to a compatible change of this workflow, an incompatible one gets v2 (README.md).
+name: private-values
+
+on:
+  workflow_call:
+    secrets:
+      patterns:
+        description: the private values, an extended regular expression (grep -E) per line, the lines of # are comments
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  private-values:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: No private value in the files, the commits and the pull request
+        env:
+          PATTERNS: ${{ secrets.patterns }}
+          HEAD_REF: ${{ github.head_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          COMMITS: ${{ github.event.pull_request.commits }}
+          TITLE: ${{ github.event.pull_request.title }}
+          BODY: ${{ github.event.pull_request.body }}
+        run: |
+          # a pull request of a fork (or of Dependabot) gets no secret: nothing to check against
+          if [[ -z "$PATTERNS" ]]; then
+            echo "::notice title=private values::no list of the private values (MCLOUD_PRIVATE_PATTERNS, none for a fork): not checked"
+            exit 0
+          fi
+          list="${RUNNER_TEMP}/private-values"
+          grep -v -e '^[[:space:]]*$' -e '^[[:space:]]*#' <<< "$PATTERNS" > "$list" || true
+          while IFS= read -r pattern; do
+            echo "::add-mask::${pattern}"
+          done < "$list"
+          found=0
+          # matches <text>: the text has a private value; an invalid list fails the job (status 2 of grep)
+          matches() {
+            local status=0
+            grep -q -E -f "$list" <<< "$1" || status=$?
+            [[ "$status" -le 1 ]] || exit 2
+            return "$status"
+          }
+
+          # the files: the file and the line of every match, never the line itself
+          places="$(git grep -I -n -E -f "$list" -- . | cut -d : -f 1,2)" || [[ $? -eq 1 ]]
+          while IFS=: read -r file line; do
+            [[ -n "$file" ]] || continue
+            echo "::error file=${file},line=${line},title=private values::${file}:${line} has a private value"
+            found=1
+          done <<< "$places"
+
+          if [[ -n "$HEAD_SHA" ]]; then
+            # the commits of the pull request: the checkout has its merge commit only
+            git cat-file -e "${HEAD_SHA}^{commit}" 2> /dev/null ||
+              git fetch --quiet --no-tags --depth="$((COMMITS + 1))" origin "$HEAD_SHA"
+            for sha in $(git rev-list --max-count="$COMMITS" "$HEAD_SHA"); do
+              if matches "$(git log -1 --format=%B "$sha")"; then
+                echo "::error title=private values::the message of the commit ${sha} has a private value (git commit --amend or git rebase -i)"
+                found=1
+              fi
+            done
+            if matches "$HEAD_REF"; then
+              echo "::error title=private values::the name of the branch has a private value"
+              found=1
+            fi
+            if matches "$TITLE"; then
+              echo "::error title=private values::the title of the pull request has a private value"
+              found=1
+            fi
+            if matches "$BODY"; then
+              echo "::error title=private values::the description of the pull request has a private value"
+              found=1
+            fi
+          fi
+          [[ "$found" -eq 0 ]] && echo "no private value"
+          exit "$found"
