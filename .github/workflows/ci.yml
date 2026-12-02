@@ -20,6 +20,12 @@ jobs:
   lint:
     uses: ./.github/workflows/lint.yml
 
+  # the reusable private-values workflow of the repositories, in its version of this commit
+  private-values:
+    uses: ./.github/workflows/private-values.yml
+    secrets:
+      patterns: ${{ secrets.MCLOUD_PRIVATE_PATTERNS }}
+
   tests:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -28,7 +34,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
-      - name: Tests of the sync, the logger, the debug mode and the terminal output (make test)
+      - name: Tests of the sync, the logger, the debug mode, the terminal output and the scripts of the workflows (make test)
         run: make test
         env:
           JUNIT_DIR: ${{ runner.temp }}/junit
