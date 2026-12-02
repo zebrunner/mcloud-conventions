@@ -102,7 +102,7 @@ The AWS side (the account `659932254483`), with the provider of [The login to pu
 
 4. Here, Settings, Rules, Rulesets, New tag ruleset: the tags `v*`, Restrict updates and Restrict deletions, the maintainers in the bypass list. The tag `v1` decides what the roles trust, so only the maintainers move it.
 
-The migration from the shared role `github-actions-ecr-public-push` (the explicit list of the repositories in its trust policy and in its policy `ecr-public-push`): the workflow tries the role of the repository first and the shared one (`fallback-role`) when it is refused, with a warning in the run. Once every repository has pushed with its own role (no warning), the shared role is removed and `fallback-role` is dropped here.
+The shared role `github-actions-ecr-public-push` of before (one trust policy and one policy `ecr-public-push` for all the repositories) is removed: every repository pushes with its own role only, there is no fallback.
 
 ## The access of the sync
 
