@@ -19,6 +19,7 @@ groups:
       - .gitignore
       - tests/requirements-lint.txt
       - Makefile
+      - AGENTS.md
   # the docker images of shell scripts: the debug mode and the logger with their tests
   shell-image:
     files:
