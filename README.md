@@ -13,6 +13,7 @@ The shared conventions, files and checks of the Zebrunner MCloud repositories: [
 | `.github/workflows/sync.yml` | runs the sync as the GitHub App `mcloud-conventions-sync` on every merge into `main` (and by hand: Actions, Sync, Run workflow) |
 | `.mcloud-conventions` | in every repository: the checksums of its shared files and blocks; `make lint` fails when one of them is changed there |
 | `.github/workflows/lint.yml` | the reusable `lint` job of the repositories: `uses: zebrunner/mcloud-conventions/.github/workflows/lint.yml@v1` |
+| `.github/workflows/private-values.yml` | the reusable `private-values` job of the repositories: no private value of the farms (an address, a host, a serial of a device, ...) in the files, the commits and the pull request, `uses: zebrunner/mcloud-conventions/.github/workflows/private-values.yml@v1`, see [The private values](#the-private-values) |
 | `.github/actions/ecr-public-login` | the login of the jobs that pull from public.ecr.aws: `uses: zebrunner/mcloud-conventions/.github/actions/ecr-public-login@v1`, see [The login to public.ecr.aws](#the-login-to-publicecraws) |
 | `.github/workflows/docker-publish.yml` | the reusable `publish` job of the images: the image of every merge into `develop` to public.ecr.aws, `uses: zebrunner/mcloud-conventions/.github/workflows/docker-publish.yml@v1`, with the push role of the repository, see [The push to public.ecr.aws](#the-push-to-publicecraws) |
 
@@ -104,6 +105,17 @@ The AWS side (the account `659932254483`), with the provider of [The login to pu
 
 The shared role `github-actions-ecr-public-push` of before (one trust policy and one policy `ecr-public-push` for all the repositories) is removed: every repository pushes with its own role only, there is no fallback.
 
+## The private values
+
+The repositories are public: the addresses, the host names, the serials and udids of the devices, the locations and the other values of the real farms stay out of their files, commits and pull requests; the tests and the examples take placeholders (CONVENTIONS.md#private-values). The `private-values` job checks it on every pull request and push:
+
+- the list of the private values is the secret `MCLOUD_PRIVATE_PATTERNS` of the repository: an extended regular expression of `grep -E` per line, the empty lines and the lines of `#` are skipped; it is kept out of every repository, its owners set it with `gh secret set MCLOUD_PRIVATE_PATTERNS -R zebrunner/<repository> < <the list>` (an organization secret, by an owner of the organization, replaces them);
+- it checks the files of the commit (`git grep`), and in a pull request the messages of its commits, its branch, its title and its description;
+- it names the place only (the file and the line, the commit, the title, ...) and masks every line of the list, never the value: the logs of the public repositories are public too;
+- without the list (a pull request of a fork or of Dependabot gets no secret) it only gives a notice.
+
+A merged commit keeps its message: amend it (`git commit --amend`, `git rebase -i`) before the merge.
+
 ## The access of the sync
 
 The sync pushes to the other repositories, so it acts as a GitHub App: the workflow gets a token of the App installation for an hour, the App is not bound to a person, and its pull requests run the CI of the repositories.
@@ -130,7 +142,7 @@ Without the App the sync takes the secret `CONVENTIONS_SYNC_TOKEN`: a fine-grain
 
 ## Add a repository
 
-1. In the repository: `.editorconfig`, `.gitignore`, `tests/requirements-lint.txt` and `Makefile` with the markers of the shared block, `tests/lint_project.sh`, the `lint` job of the reusable workflow.
+1. In the repository: `.editorconfig`, `.gitignore`, `tests/requirements-lint.txt` and `Makefile` with the markers of the shared block, `tests/lint_project.sh`, the `lint` and `private-values` jobs of the reusable workflows, the secret `MCLOUD_PRIVATE_PATTERNS` ([The private values](#the-private-values)).
 2. Here: the repository in `sync/targets.yml`; the App installed on it (Configure of the App in the organization Settings).
 3. Run the Sync workflow: the pull request brings the shared files and `.mcloud-conventions`.
 
@@ -139,7 +151,7 @@ Without the App the sync takes the secret `CONVENTIONS_SYNC_TOKEN`: a fine-grain
 | Target | What it checks | Needs |
 | --- | --- | --- |
 | `make lint` | the shared `tests/lint.sh` with `tests/lint_project.sh` of this repository, ruff of the sync | Python 3; on macOS `brew install hadolint` |
-| `make test` | `tests/sync_test.sh` (the sync with local repositories), the logger and the debug mode | bash, Python 3 (PyYAML is installed into `.venv`, not the linters) |
+| `make test` | `tests/sync_test.sh` (the sync with local repositories), the logger, the debug mode and the scripts of the workflows | bash, Python 3 (PyYAML is installed into `.venv`, not the linters) |
 | `make sync-preview` | the changes the sync would make in the repositories, nothing is pushed | Python 3 (PyYAML is installed into `.venv`), git |
 
 `python3 sync/sync.py --repo zebrunner/appium --local zebrunner/appium=../appium` applies the shared files to a local checkout.
