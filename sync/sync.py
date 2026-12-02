@@ -21,6 +21,9 @@ import yaml
 SOURCE = Path(__file__).resolve().parent.parent
 START = "# >>> mcloud-conventions"
 END = "# <<< mcloud-conventions"
+# a `#` line is a heading in Markdown: its markers are link reference definitions, which GitHub does not render
+MD_START = "[//]: <> (>>> mcloud-conventions"
+MD_END = "[//]: <> (<<< mcloud-conventions"
 MANIFEST = ".mcloud-conventions"
 BRANCH = "mcloud-conventions-sync"
 SOURCE_REPO = "zebrunner/mcloud-conventions"
@@ -41,13 +44,20 @@ def run(*args, cwd=None, check=True):
     return result.stdout.rstrip()
 
 
+def markers(path):
+    """the start and end markers of the shared block of a file"""
+    return (MD_START, MD_END) if path.endswith(".md") else (START, END)
+
+
 def block_of(text, where):
-    """the shared block of a text, the marker lines included; a SyncError when the markers are missing"""
+    """the shared block of the text of the file `where`, the marker lines included; a SyncError when the markers are
+    missing"""
+    start, end = markers(where)
     lines = text.splitlines(keepends=True)
-    starts = [i for i, line in enumerate(lines) if line.startswith(START)]
-    ends = [i for i, line in enumerate(lines) if line.startswith(END)]
+    starts = [i for i, line in enumerate(lines) if line.startswith(start)]
+    ends = [i for i, line in enumerate(lines) if line.startswith(end)]
     if len(starts) != 1 or len(ends) != 1 or ends[0] < starts[0]:
-        raise SyncError(f"{where}: one block between '{START}' and '{END}' is expected")
+        raise SyncError(f"{where}: one block between '{start}' and '{end}' is expected")
     return starts[0], ends[0] + 1, "".join(lines[starts[0] : ends[0] + 1])
 
 

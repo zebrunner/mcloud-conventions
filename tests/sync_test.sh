@@ -19,6 +19,7 @@ target() {
   printf '# >>> mcloud-conventions old\nold = true\n# <<< mcloud-conventions\n\n[*.java]\nindent_size = 4\n' > "$1/.editorconfig"
   printf '# >>> mcloud-conventions old\n.old\n# <<< mcloud-conventions\ntarget\n' > "$1/.gitignore"
   printf '# >>> mcloud-conventions old\nold==1.0\n# <<< mcloud-conventions\nextra==2.0\n' > "$1/tests/requirements-lint.txt"
+  printf '# Agents\n\n[//]: <> (>>> mcloud-conventions old)\n\nold\n\n[//]: <> (<<< mcloud-conventions)\n\n## Project\n' > "$1/AGENTS.md"
   git init --quiet "$1"
   git_in "$1" add --all
   git_in "$1" commit --quiet --message init
@@ -29,9 +30,13 @@ sync() {
   python3 sync/sync.py --config "${WORK}/targets.yml" "$@" 2>&1
 }
 
-# block <file>: the shared block of a file, the marker lines included
+# block <file>: the shared block of a file, the marker lines included (link reference definitions in Markdown)
 block() {
-  sed -n '/^# >>> mcloud-conventions/,/^# <<< mcloud-conventions/p' "$1"
+  if [[ "$1" == *.md ]]; then
+    sed -n '/^\[\/\/\]: <> (>>> mcloud-conventions/,/^\[\/\/\]: <> (<<< mcloud-conventions/p' "$1"
+  else
+    sed -n '/^# >>> mcloud-conventions/,/^# <<< mcloud-conventions/p' "$1"
+  fi
 }
 
 # sum <path>[#block]: the SHA-256 like tests/lint.sh computes it
@@ -48,7 +53,7 @@ cat > "${WORK}/targets.yml" << 'EOF'
 groups:
   all:
     files: [CONVENTIONS.md, tests/lint.sh]
-    blocks: [.editorconfig, .gitignore, tests/requirements-lint.txt]
+    blocks: [.editorconfig, .gitignore, tests/requirements-lint.txt, AGENTS.md]
   shell-image:
     files:
       - shared/util/logger.sh: util/logger.sh
@@ -69,19 +74,21 @@ check_contains "the changes are shown" "test/image: changes:" "$out"
 check "CONVENTIONS.md is copied" "$(cat CONVENTIONS.md)" "$(cat "${IMAGE}/CONVENTIONS.md")"
 check "the paths of the repository are applied" "$(cat shared/util/logger.sh)" "$(cat "${IMAGE}/files/util/logger.sh" 2> /dev/null)"
 check "the mode is kept" "true" "$([[ -x "${IMAGE}/tests/lint.sh" ]] && echo true || echo false)"
-for file in .editorconfig .gitignore tests/requirements-lint.txt; do
+for file in .editorconfig .gitignore tests/requirements-lint.txt AGENTS.md; do
   check "the shared block of ${file}" "$(block "$file")" "$(block "${IMAGE}/${file}")"
 done
 check_contains "the project part of .editorconfig is kept" "[*.java]" "$(cat "${IMAGE}/.editorconfig")"
 check_contains "the project part of .gitignore is kept" "target" "$(tail -1 "${IMAGE}/.gitignore")"
 check_contains "the project part of the requirements is kept" "extra==2.0" "$(cat "${IMAGE}/tests/requirements-lint.txt")"
+check "the project parts of AGENTS.md are kept" "# Agents|## Project" "$(head -1 "${IMAGE}/AGENTS.md")|$(tail -1 "${IMAGE}/AGENTS.md")"
 
 section "manifest"
 manifest="${IMAGE}/.mcloud-conventions"
 check_contains "the source is recorded" "# synced from zebrunner/mcloud-conventions@" "$(cat "$manifest" 2> /dev/null)"
 entries="$(grep -v '^#' "$manifest" | awk '{ print $2 }' | tr '\n' ' ')"
 check "every shared file and block is listed" \
-  "CONVENTIONS.md tests/lint.sh files/util/logger.sh .editorconfig#block .gitignore#block tests/requirements-lint.txt#block " "$entries"
+  "CONVENTIONS.md tests/lint.sh files/util/logger.sh .editorconfig#block .gitignore#block tests/requirements-lint.txt#block AGENTS.md#block " \
+  "$entries"
 mismatches="$(cd "$IMAGE" && grep -v '^#' .mcloud-conventions | while read -r expected path; do
   [[ "$(sum "$path")" == "$expected" ]] || echo "$path"
 done)"
@@ -98,12 +105,12 @@ check "the shared file is the one of the source again" "$(cat tests/lint.sh)" "$
 
 section "a file that is no longer shared"
 sed -e 's/files: \[CONVENTIONS.md, tests\/lint.sh\]/files: [CONVENTIONS.md]/' \
-  -e 's/blocks: \[.editorconfig, .gitignore, tests\/requirements-lint.txt\]/blocks: [.editorconfig, .gitignore]/' \
+  -e 's/blocks: \[.editorconfig, .gitignore, tests\/requirements-lint.txt, AGENTS.md\]/blocks: [.editorconfig, .gitignore, AGENTS.md]/' \
   "${WORK}/targets.yml" > "${WORK}/fewer.yml"
 out="$(sync --config "${WORK}/fewer.yml" --repo test/image --local "test/image=${IMAGE}")"
 check_contains "the removal is a change" "tests/lint.sh" "$out"
 check "the synced file is removed" "false" "$([[ -e "${IMAGE}/tests/lint.sh" ]] && echo true || echo false)"
-check "the manifest lists the shared files only" "CONVENTIONS.md files/util/logger.sh .editorconfig#block .gitignore#block " \
+check "the manifest lists the shared files only" "CONVENTIONS.md files/util/logger.sh .editorconfig#block .gitignore#block AGENTS.md#block " \
   "$(grep -v '^#' "${IMAGE}/.mcloud-conventions" | awk '{ print $2 }' | tr '\n' ' ')"
 check "the block that is no longer shared stays" "$(block tests/requirements-lint.txt)" "$(block "${IMAGE}/tests/requirements-lint.txt")"
 git_in "$IMAGE" checkout --quiet -- .
@@ -193,5 +200,9 @@ out="$(sync --repo test/broken --local "test/broken=${BROKEN}")"
 status=$?
 check_contains "the missing markers are reported" "test/broken: FAIL: test/broken/.editorconfig: one block between" "$out"
 check "the sync fails" "1" "$status"
+git_in "$BROKEN" checkout --quiet -- .editorconfig
+printf '# >>> mcloud-conventions\nold\n# <<< mcloud-conventions\n' > "${BROKEN}/AGENTS.md"
+out="$(sync --repo test/broken --local "test/broken=${BROKEN}")"
+check_contains "the # markers are not the ones of Markdown" "test/broken: FAIL: test/broken/AGENTS.md: one block between '[//]: <> (>>>" "$out"
 
 finish
