@@ -12,9 +12,10 @@
 # <version> is the file VERSION of the repository, the release in work (CONVENTIONS.md#versions). Each platform of
 # PLATFORMS of the Makefile is built on a runner of its own (arm64 on an arm64 runner, no QEMU) and pushed by digest
 # (PUSH_OUTPUT of make push, its cache in PUSH_CACHE), then the platforms are merged into the image; a Makefile without
-# PUSH_OUTPUT is refused (CONVENTIONS.md#makefile). The tag <version>-<branch>-latest is moved to the image
-# only while the commit is still the head of the branch, so a slower run of an older commit does not take it back; the
-# merge and the copy are retried while ECR Public does not serve the pushed manifests yet (tests/docker_publish_test.sh).
+# PUSH_OUTPUT is refused (CONVENTIONS.md#makefile). The tag <version>-<branch>-latest is moved to the image (made
+# from the digests of the platforms, not copied from the tag of the image, which a rebuilt commit overwrites) only while
+# the commit is still the head of the branch, so a slower run of an older commit does not take it back; the merge and
+# the copy are retried while ECR Public does not serve the pushed manifests yet (tests/docker_publish_test.sh).
 # The login uses the push role of the repository, github-actions-ecr-push-<the name of the GitHub repository>: it can push
 # only the image of its repository and only from this workflow at v1 on develop (README.md#the-push-to-publicecraws).
 # The tag v1 is moved to a compatible change of this workflow, an incompatible one gets v2 (README.md).
@@ -250,6 +251,8 @@ jobs:
             fi
             sources+=("${IMAGE_REPO}@${digest}")
           done
+          # the sources of the latest tag too: a tag read back can be the earlier image of a rebuilt commit
+          printf '%s\n' "${sources[@]}" > "${RUNNER_TEMP}/sources"
           # one platform is tagged as it is, as make push pushes it; more of them get an index
           options=(--tag "$IMAGE")
           ((${#sources[@]} > 1)) || options+=(--prefer-index=false)
@@ -272,10 +275,15 @@ jobs:
         run: |
           head="$(git ls-remote --heads origin "$GITHUB_REF" | cut -f 1)"
           if [[ "$head" == "$GITHUB_SHA" ]]; then
-            # the same manifest under the second tag, also for an image of one platform. ECR Public serves a manifest
-            # just pushed seconds later ("not found"): 6 attempts within 150 s
+            # the same manifest from the digests of the merge, not from the tag of the image: a rebuild of the same
+            # commit (workflow_dispatch, a new base image) overwrites that tag, and ECR Public can serve its earlier
+            # manifest for minutes. ECR Public serves a manifest just pushed seconds later ("not found"): 6 attempts
+            # within 150 s
+            mapfile -t sources < "${RUNNER_TEMP}/sources"
+            options=(--tag "$LATEST")
+            ((${#sources[@]} > 1)) || options+=(--prefer-index=false)
             attempt=1
-            until docker buildx imagetools create --prefer-index=false --tag "$LATEST" "$IMAGE"; do
+            until docker buildx imagetools create "${options[@]}" "${sources[@]}"; do
               if ((attempt == 6)); then
                 echo "::error title=docker-publish::${IMAGE} is not copied to ${LATEST} after ${attempt} attempts"
                 exit 1

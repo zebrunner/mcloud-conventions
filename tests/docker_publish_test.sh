@@ -202,6 +202,8 @@ check "the step succeeds" "0" "$?"
 check "one index of the platforms in their order" \
   "buildx|imagetools|create|--tag|public.ecr.aws/zebrunner/x:3.1-develop-abc1234|public.ecr.aws/zebrunner/x@${digest_a}|public.ecr.aws/zebrunner/x@${digest_b}" \
   "$(calls docker)"
+check "the sources for the latest tag" "public.ecr.aws/zebrunner/x@${digest_a}
+public.ecr.aws/zebrunner/x@${digest_b}" "$(cat "${WORK}/runner/sources" 2> /dev/null)"
 merge 0 linux/amd64 "$digest_a" > /dev/null
 check "one platform: its manifest is tagged" \
   "buildx|imagetools|create|--tag|public.ecr.aws/zebrunner/x:3.1-develop-abc1234|--prefer-index=false|public.ecr.aws/zebrunner/x@${digest_a}" \
@@ -220,19 +222,34 @@ check "the platforms are never served: the step fails" "1" "$?"
 check "six merges" "6" "$(calls docker | wc -l | tr -d ' ')"
 check_contains "the platforms are never served: the error" "::error title=docker-publish::linux/amd64,linux/arm64 are not merged into public.ecr.aws/zebrunner/x:3.1-develop-abc1234 after 6 attempts" "$out"
 
-# latest <failures> [<head of the branch>]: the step of the latest tag
+# latest <failures> [<head of the branch>] [<sources...>]: the step of the latest tag with the sources of the merge (two
+# platforms by default)
 latest() {
-  run latest FAILURES="$1" HEAD_SHA="${2:-abc1234def}" IMAGE=public.ecr.aws/zebrunner/x:3.1-develop-abc1234 \
+  local failures="$1" head="${2:-abc1234def}"
+  shift 2 2> /dev/null || shift
+  rm -rf "${WORK}/runner"
+  mkdir -p "${WORK}/runner"
+  if (($#)); then
+    printf '%s\n' "$@" > "${WORK}/runner/sources"
+  else
+    printf '%s\n' "public.ecr.aws/zebrunner/x@${digest_a}" "public.ecr.aws/zebrunner/x@${digest_b}" > "${WORK}/runner/sources"
+  fi
+  run latest FAILURES="$failures" HEAD_SHA="$head" IMAGE=public.ecr.aws/zebrunner/x:3.1-develop-abc1234 \
     LATEST=public.ecr.aws/zebrunner/x:3.1-develop-latest
 }
 
 section "the copy of the manifest"
 out="$(latest 0)"
 check "the tag is moved" "0" "$?"
-check "one copy" "buildx|imagetools|create|--prefer-index=false|--tag|public.ecr.aws/zebrunner/x:3.1-develop-latest|public.ecr.aws/zebrunner/x:3.1-develop-abc1234" \
+check "one index from the digests of the merge, not from the tag of the image (a rebuilt commit)" \
+  "buildx|imagetools|create|--tag|public.ecr.aws/zebrunner/x:3.1-develop-latest|public.ecr.aws/zebrunner/x@${digest_a}|public.ecr.aws/zebrunner/x@${digest_b}" \
   "$(calls docker)"
 check "moved=true" "moved=true" "$(cat "${WORK}/output")"
 check "no wait" "" "$(calls sleep)"
+latest 0 abc1234def "public.ecr.aws/zebrunner/x@${digest_a}" > /dev/null
+check "one platform: its manifest is tagged" \
+  "buildx|imagetools|create|--tag|public.ecr.aws/zebrunner/x:3.1-develop-latest|--prefer-index=false|public.ecr.aws/zebrunner/x@${digest_a}" \
+  "$(calls docker)"
 
 section "ECR Public does not serve the pushed manifest yet"
 out="$(latest 2)"
