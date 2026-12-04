@@ -25,4 +25,4 @@ mcloud-conventions is the source of the shared files and blocks: `sync/targets.y
 - A shared file or block is changed here; the merge into `main` syncs it into the repositories. `make sync-preview` shows the changes the sync would make in every repository, nothing is pushed.
 - A new shared block needs its markers in the file of every target repository first: the sync fails without them.
 - `make check` runs the linters, ruff and `tests/*_test.sh`; `tests/sync_test.sh` tests the sync with local target repositories.
-- A change of `.github/workflows/lint.yml`, `.github/workflows/docker-publish.yml` or `.github/actions/` reaches the repositories through the tag `v1`, see README.md.
+- A change of `.github/workflows/lint.yml`, `.github/workflows/docker-publish.yml`, `.github/workflows/release.yml` or `.github/actions/` reaches the repositories through the tag `v1`, see README.md.

@@ -1,8 +1,9 @@
 #!/bin/bash
-# Tests of the scripts of .github/workflows/docker-publish.yml, run with make, git, docker and sleep stubs: the tags and
-# the platforms of the image from VERSION and the Makefile, the push role of the repository, the push of a platform by digest (make push), the merge of
-# the platforms, the move of the latest tag (the copy of the manifest is retried while ECR Public does not serve it yet,
-# the tag is left to a newer commit of the branch).
+# Tests of the scripts of .github/workflows/docker-publish.yml, run with make, git, gh, docker and sleep stubs: the tags
+# and the platforms of the image from VERSION and the Makefile (a release of a tag of git), the commit of a release on
+# main, the push role of the repository, the push of a platform by digest (make push), a release that is published
+# already, the merge of the platforms, the move of the latest tag (the copy of the manifest is retried while ECR Public
+# does not serve it yet, the tag is left to a newer commit of the branch).
 source "$(dirname "$0")/lib.sh"
 cd "$REPO" || exit 1
 
@@ -18,8 +19,10 @@ with open(".github/workflows/docker-publish.yml") as file:
     jobs = yaml.safe_load(file)["jobs"]
 for job, name, script in [
     ("prepare", "The tags and the platforms of the image", "tags"),
+    ("prepare", "The commit of the release is on main", "main"),
     ("prepare", "The push role", "role"),
     ("build", "Build and push the image (make push)", "push"),
+    ("publish", "The image of the release is new", "new"),
     ("publish", "Merge the platforms into the image", "merge"),
     ("publish", "Move the latest tag of the branch", "latest"),
 ]:
@@ -32,8 +35,21 @@ record_stub sleep
 # git ls-remote: the head of the branch is $HEAD_SHA
 # shellcheck disable=SC2016
 stub git 'printf "%s\trefs/heads/develop\n" "$HEAD_SHA"'
-# docker: imagetools create fails the first $FAILURES times (the count in ${WORK}/copies)
+# gh api: the status $STATUS of the compare, fails without it
+stub gh "(IFS='|'; echo \"gh|\$*\") >> '${WORK}/calls.log'
+[[ -n \"\$STATUS\" ]] || { echo 'HTTP 404: Not Found' >&2; exit 1; }
+echo \"\$STATUS\""
+# docker: imagetools inspect finds the image with INSPECT=found, does not with INSPECT=missing, fails otherwise;
+# imagetools create fails the first $FAILURES times (the count in ${WORK}/copies)
 stub docker "(IFS='|'; echo \"docker|\$*\") >> '${WORK}/calls.log'
+if [[ \"\$2|\$3\" == imagetools\|inspect ]]; then
+  case \"\$INSPECT\" in
+  found) echo \"Name: \$4\" ;;
+  missing) echo \"ERROR: \$4: not found\" >&2; exit 1 ;;
+  *) echo 'ERROR: unexpected status from HEAD request: 429 Too Many Requests' >&2; exit 1 ;;
+  esac
+  exit 0
+fi
 copies=\$(( \$(cat '${WORK}/copies' 2> /dev/null || echo 0) + 1 ))
 echo \"\$copies\" > '${WORK}/copies'
 if (( copies <= FAILURES )); then
@@ -50,7 +66,7 @@ run() {
   rm -f "${WORK}/copies"
   : > "${WORK}/output"
   env PATH="${WORK}/bin:${PATH}" FAILURES=0 HEAD_SHA=abc1234def GITHUB_SHA=abc1234def GITHUB_REF=refs/heads/develop \
-    GITHUB_REF_NAME=develop GITHUB_REPOSITORY=zebrunner/x GITHUB_OUTPUT="${WORK}/output" RUNNER_TEMP="${WORK}/runner" \
+    GITHUB_REF_NAME=develop GITHUB_REPOSITORY=zebrunner/x STATUS= INSPECT= GITHUB_OUTPUT="${WORK}/output" RUNNER_TEMP="${WORK}/runner" \
     "$@" bash -e "${WORK}/${script}.sh" 2>&1
 }
 
@@ -94,13 +110,58 @@ check "the tag" "3.1-develop-abc1234" "$(output tag)"
 check "the latest tag" "3.1-develop-latest" "$(output latest)"
 tags IMAGE_REPO=registry.example.com/y > /dev/null
 check "the input image-repo" "registry.example.com/y:3.1-develop-abc1234" "$(output image)"
-out="$(tags GITHUB_REF=refs/tags/v1 GITHUB_REF_NAME=v1)"
-check "a tag of git: the step fails" "1" "$?"
-check_contains "a tag of git: the error" "::error title=docker-publish::refs/tags/v1 is not a branch" "$out"
+out="$(tags GITHUB_REF=refs/pull/1/merge GITHUB_REF_NAME=1/merge)"
+check "a pull request: the step fails" "1" "$?"
+check_contains "a pull request: the error" \
+  "::error title=docker-publish::refs/pull/1/merge is neither a tag of git nor a branch whose name can be a part of a docker tag" "$out"
+out="$(tags GITHUB_REF=refs/heads/Feat GITHUB_REF_NAME=Feat)"
+check "a branch that is not a part of a docker tag: the step fails" "1" "$?"
 echo 3.1-rc > "${WORK}/project/VERSION"
 out="$(tags)"
 check "a VERSION that is not a release: the step fails" "1" "$?"
 check_contains "a VERSION that is not a release: the error" "VERSION is the release in work, e.g. 3.1: '3.1-rc'" "$out"
+
+section "the tags of a release"
+project linux/amd64,linux/arm64
+out="$(tags GITHUB_REF=refs/tags/3.1 GITHUB_REF_NAME=3.1)"
+check "the step succeeds" "0" "$?"
+check "the image of the version" "public.ecr.aws/zebrunner/x:3.1" "$(output image)"
+check "the tag" "3.1" "$(output tag)"
+check "no latest tag" "" "$(output latest)"
+check_contains "the platforms" "linux/amd64,linux/arm64" "$(output platforms)"
+out="$(tags GITHUB_REF=refs/tags/3.0 GITHUB_REF_NAME=3.0)"
+check "a tag that is not VERSION: the step fails" "1" "$?"
+check_contains "a tag that is not VERSION: the error" \
+  "::error file=VERSION,title=docker-publish::the tag 3.0 is not the release in work of VERSION: '3.1'" "$out"
+check "a tag that is not VERSION: no outputs" "" "$(cat "${WORK}/output")"
+out="$(tags GITHUB_REF=refs/tags/v1 GITHUB_REF_NAME=v1)"
+check "a tag that is not a version: the step fails" "1" "$?"
+echo 3.1-rc > "${WORK}/project/VERSION"
+out="$(tags GITHUB_REF=refs/tags/3.1-rc GITHUB_REF_NAME=3.1-rc)"
+check "a tag of a VERSION that is not a release: the step fails" "1" "$?"
+check_contains "a tag of a VERSION that is not a release: the error" "VERSION is the release in work, e.g. 3.1: '3.1-rc'" "$out"
+
+# main <status of the compare>: the step of the commit of a release on main
+main() {
+  run main GITHUB_REF=refs/tags/3.1 GITHUB_REF_NAME=3.1 STATUS="$1"
+}
+
+section "the commit of a release on main"
+out="$(main identical)"
+check "the head of main: the step succeeds" "0" "$?"
+check "the commit is compared with main" "api|repos/zebrunner/x/compare/main...abc1234def|--jq|.status" "$(calls gh)"
+out="$(main behind)"
+check "an earlier commit of main: the step succeeds" "0" "$?"
+out="$(main ahead)"
+check "a commit after main: the step fails" "1" "$?"
+check_contains "a commit after main: the error" \
+  "::error title=docker-publish::the tag 3.1 is not on a commit of main (ahead): a release is a merge into main" "$out"
+out="$(main diverged)"
+check "a commit of another branch: the step fails" "1" "$?"
+out="$(main "")"
+check "the compare fails: the step fails" "1" "$?"
+check_contains "the compare fails: the error" \
+  "::error title=docker-publish::the commit of 3.1 is not compared with main: HTTP 404: Not Found" "$out"
 
 # role <env...>: the step of the push role, the input role of the default
 role() {
@@ -181,6 +242,24 @@ out="$(push DIGEST=)"
 check "no digest: the step fails" "1" "$?"
 check_contains "no digest: the error" "::error title=docker-publish::make push of linux/arm64 wrote no digest of the image" "$out"
 check "no digest: no file" "" "$(ls "${WORK}/runner/digests" 2> /dev/null)"
+
+# new <inspect>: the step of the image of a release that is published already
+new() {
+  run new GITHUB_REF=refs/tags/3.1 GITHUB_REF_NAME=3.1 IMAGE=public.ecr.aws/zebrunner/x:3.1 INSPECT="$1"
+}
+
+section "the image of a release is never overwritten"
+out="$(new missing)"
+check "a new version: the step succeeds" "0" "$?"
+check "the image is looked up" "buildx|imagetools|inspect|public.ecr.aws/zebrunner/x:3.1" "$(calls docker)"
+out="$(new found)"
+check "a published version: the step fails" "1" "$?"
+check_contains "a published version: the error" \
+  "::error title=docker-publish::public.ecr.aws/zebrunner/x:3.1 is published already: a release is never overwritten, a fix is a new version" "$out"
+out="$(new error)"
+check "the lookup fails: the step fails" "1" "$?"
+check_contains "the lookup fails: the error" \
+  "::error title=docker-publish::public.ecr.aws/zebrunner/x:3.1 is not checked, a release is never overwritten: ERROR: unexpected status from HEAD request: 429 Too Many Requests" "$out"
 
 # merge <failures> <platforms> <digests...>: the step of the merge with the digests of the platforms (linux-amd64,
 # linux-arm64 in this order)
