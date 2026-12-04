@@ -1,0 +1,100 @@
+---
+# The release job of the MCloud repositories: the GitHub release of a tag of git, after the checks of CI and the publish
+# job of the image.
+#   jobs:
+#     release:
+#       needs: [lint, tests, docker, publish]
+#       if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+#       permissions:
+#         contents: write
+#       uses: zebrunner/mcloud-conventions/.github/workflows/release.yml@v1
+#       with:
+#         image: ${{ needs.publish.outputs.image }}
+# The tag is the file VERSION of the repository, the release in work, on a commit of main (CONVENTIONS.md#versions);
+# the release gets the notes of the merged pull requests since the release before and the image, a repository without an
+# image (mcloud, mcloud-agent) gives none. An existing release is not changed (tests/release_test.sh).
+# The tag v1 is moved to a compatible change of this workflow, an incompatible one gets v2 (README.md).
+name: release
+
+on:
+  workflow_call:
+    inputs:
+      image:
+        description: the image of the release, <image-repo>:<version> (the output image of docker-publish), none by default
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: The tag is the release in work
+        env:
+          IMAGE: ${{ inputs.image }}
+        run: |
+          if [[ "$GITHUB_REF" != refs/tags/* ]]; then
+            echo "::error title=release::${GITHUB_REF} is not a tag of git"
+            exit 1
+          fi
+          version="$(tr -d '[:space:]' 2> /dev/null < VERSION || true)"
+          if [[ ! "$version" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+            echo "::error file=VERSION,title=release::VERSION is the release in work, e.g. 3.1: '${version}'"
+            exit 1
+          fi
+          if [[ "$GITHUB_REF_NAME" != "$version" ]]; then
+            echo "::error file=VERSION,title=release::the tag ${GITHUB_REF_NAME} is not the release in work of VERSION: '${version}'"
+            exit 1
+          fi
+          if [[ -n "$IMAGE" && "$IMAGE" != *":${version}" ]]; then
+            echo "::error title=release::the image ${IMAGE} is not the one of the release ${version}"
+            exit 1
+          fi
+      - name: The commit of the release is on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # a release is a commit of main: develop is merged into main, then the merge is tagged (CONVENTIONS.md#versions)
+          if ! status="$(gh api "repos/${GITHUB_REPOSITORY}/compare/main...${GITHUB_SHA}" --jq .status 2>&1)"; then
+            echo "::error title=release::the commit of ${GITHUB_REF_NAME} is not compared with main: ${status}"
+            exit 1
+          fi
+          # identical: the head of main, behind: an earlier commit of main
+          if [[ "$status" != identical && "$status" != behind ]]; then
+            echo "::error title=release::the tag ${GITHUB_REF_NAME} is not on a commit of main (${status}): a release is a merge into main"
+            exit 1
+          fi
+      - name: The GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ inputs.image }}
+        run: |
+          # an existing release (a rerun) is not changed: its notes may be edited by hand
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json tagName > /dev/null 2>&1; then
+            echo "::error title=release::the release ${GITHUB_REF_NAME} exists already: a release is never changed, a fix is a new version"
+            exit 1
+          fi
+          # the image comes before the generated notes of the merged pull requests
+          notes="${RUNNER_TEMP}/notes.md"
+          if [[ -n "$IMAGE" ]]; then
+            printf 'The image: %s\n' "\`${IMAGE}\`" > "$notes"
+          else
+            : > "$notes"
+          fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" \
+            --generate-notes --notes-file "$notes"
+          {
+            echo "### The release ${GITHUB_REF_NAME}"
+            echo "- https://github.com/${GITHUB_REPOSITORY}/releases/tag/${GITHUB_REF_NAME}"
+            if [[ -n "$IMAGE" ]]; then
+              echo "- \`${IMAGE}\`"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
