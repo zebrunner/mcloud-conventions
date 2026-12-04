@@ -1,9 +1,10 @@
 ---
-# The publish job of the MCloud images: the image of a branch is pushed to public.ecr.aws after the checks of CI.
+# The publish job of the MCloud images: the image of a branch or of a release is pushed to public.ecr.aws after the
+# checks of CI.
 #   jobs:
 #     publish:
 #       needs: [lint, tests, docker]
-#       if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
+#       if: github.event_name == 'push' && (github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/tags/'))
 #       permissions:
 #         contents: read
 #         id-token: write
@@ -16,8 +17,11 @@
 # from the digests of the platforms, not copied from the tag of the image, which a rebuilt commit overwrites) only while
 # the commit is still the head of the branch, so a slower run of an older commit does not take it back; the merge and
 # the copy are retried while ECR Public does not serve the pushed manifests yet (tests/docker_publish_test.sh).
+# A tag of git is a release (CONVENTIONS.md#versions): the tag is VERSION and its commit is on main, the image is
+# <version> and no latest tag is moved; an image of the release that is published already is never overwritten.
 # The login uses the push role of the repository, github-actions-ecr-push-<the name of the GitHub repository>: it can push
-# only the image of its repository and only from this workflow at v1 on develop (README.md#the-push-to-publicecraws).
+# only the image of its repository and only from this workflow at v1 on develop or on a tag of git
+# (README.md#the-push-to-publicecraws).
 # The tag v1 is moved to a compatible change of this workflow, an incompatible one gets v2 (README.md).
 name: docker-publish
 
@@ -43,7 +47,7 @@ on:
         description: the pushed image, <image-repo>:<version>-<branch>-<sha>
         value: ${{ jobs.publish.outputs.image }}
       latest:
-        description: "`true` when <version>-<branch>-latest was moved to the image"
+        description: "`true` when <version>-<branch>-latest was moved to the image (never for a release)"
         value: ${{ jobs.publish.outputs.latest }}
 
 permissions:
@@ -70,8 +74,8 @@ jobs:
         env:
           IMAGE_REPO: ${{ inputs.image-repo }}
         run: |
-          if [[ "$GITHUB_REF" != refs/heads/* || ! "$GITHUB_REF_NAME" =~ ^[a-z0-9][a-z0-9._-]*$ ]]; then
-            echo "::error title=docker-publish::${GITHUB_REF} is not a branch whose name can be a part of a docker tag"
+          if [[ "$GITHUB_REF" != refs/tags/* && ("$GITHUB_REF" != refs/heads/* || ! "$GITHUB_REF_NAME" =~ ^[a-z0-9][a-z0-9._-]*$) ]]; then
+            echo "::error title=docker-publish::${GITHUB_REF} is neither a tag of git nor a branch whose name can be a part of a docker tag"
             exit 1
           fi
           version="$(tr -d '[:space:]' 2> /dev/null < VERSION || true)"
@@ -80,7 +84,18 @@ jobs:
             exit 1
           fi
           image_repo="${IMAGE_REPO:-public.ecr.aws/zebrunner/${GITHUB_REPOSITORY#*/}}"
-          tag="${version}-${GITHUB_REF_NAME}-${GITHUB_SHA::7}"
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            # a release: the image is tagged <version>, a branch has no latest tag of it
+            if [[ "$GITHUB_REF_NAME" != "$version" ]]; then
+              echo "::error file=VERSION,title=docker-publish::the tag ${GITHUB_REF_NAME} is not the release in work of VERSION: '${version}'"
+              exit 1
+            fi
+            tag="$version"
+            latest=""
+          else
+            tag="${version}-${GITHUB_REF_NAME}-${GITHUB_SHA::7}"
+            latest="${version}-${GITHUB_REF_NAME}-latest"
+          fi
           # shellcheck disable=SC2016 # $(PLATFORMS) is expanded by make
           platforms="$(make --no-print-directory -s -f Makefile -f - docker-publish-platforms \
             <<< 'docker-publish-platforms: ; @echo $(PLATFORMS)' | tr -d '[:space:]')"
@@ -106,11 +121,26 @@ jobs:
           {
             echo "image-repo=${image_repo}"
             echo "tag=${tag}"
-            echo "latest=${version}-${GITHUB_REF_NAME}-latest"
+            echo "latest=${latest}"
             echo "image=${image_repo}:${tag}"
             echo "platforms=${platforms}"
             echo "matrix=${matrix}"
           } >> "$GITHUB_OUTPUT"
+      - name: The commit of the release is on main
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # a release is a commit of main: develop is merged into main, then the merge is tagged (CONVENTIONS.md#versions)
+          if ! status="$(gh api "repos/${GITHUB_REPOSITORY}/compare/main...${GITHUB_SHA}" --jq .status 2>&1)"; then
+            echo "::error title=docker-publish::the commit of ${GITHUB_REF_NAME} is not compared with main: ${status}"
+            exit 1
+          fi
+          # identical: the head of main, behind: an earlier commit of main
+          if [[ "$status" != identical && "$status" != behind ]]; then
+            echo "::error title=docker-publish::the tag ${GITHUB_REF_NAME} is not on a commit of main (${status}): a release is a merge into main"
+            exit 1
+          fi
       - name: The push role
         id: role
         env:
@@ -236,6 +266,20 @@ jobs:
           pattern: docker-publish-digest-*
           path: ${{ runner.temp }}/digests
           merge-multiple: true
+      - name: The image of the release is new
+        if: needs.prepare.outputs.latest == ''
+        env:
+          IMAGE: ${{ needs.prepare.outputs.image }}
+        run: |
+          # a release is never overwritten: a fix is a new version (CONVENTIONS.md#versions)
+          if out="$(docker buildx imagetools inspect "$IMAGE" 2>&1)"; then
+            echo "::error title=docker-publish::${IMAGE} is published already: a release is never overwritten, a fix is a new version"
+            exit 1
+          fi
+          if [[ "$out" != *"not found"* ]]; then
+            echo "::error title=docker-publish::${IMAGE} is not checked, a release is never overwritten: ${out}"
+            exit 1
+          fi
       - name: Merge the platforms into the image
         env:
           IMAGE_REPO: ${{ needs.prepare.outputs.image-repo }}
@@ -269,6 +313,7 @@ jobs:
           done
       - name: Move the latest tag of the branch
         id: latest
+        if: needs.prepare.outputs.latest != ''
         env:
           IMAGE: ${{ needs.prepare.outputs.image }}
           LATEST: ${{ needs.prepare.outputs.image-repo }}:${{ needs.prepare.outputs.latest }}
@@ -305,7 +350,11 @@ jobs:
           MOVED: ${{ steps.latest.outputs.moved }}
         run: |
           {
-            echo "### The image of ${GITHUB_REF_NAME}"
+            if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+              echo "### The image of the release ${GITHUB_REF_NAME}"
+            else
+              echo "### The image of ${GITHUB_REF_NAME}"
+            fi
             echo "- \`${IMAGE}\` (${PLATFORMS//,/, })"
             if [[ "$MOVED" == true ]]; then
               echo "- \`${LATEST}\`"

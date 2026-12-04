@@ -15,7 +15,8 @@ The shared conventions, files and checks of the Zebrunner MCloud repositories: [
 | `.github/workflows/lint.yml` | the reusable `lint` job of the repositories: `uses: zebrunner/mcloud-conventions/.github/workflows/lint.yml@v1` |
 | `.github/workflows/private-values.yml` | the reusable `private-values` job of the repositories: no private value of the farms (an address, a host, a serial of a device, ...) in the files, the commits and the pull request, `uses: zebrunner/mcloud-conventions/.github/workflows/private-values.yml@v1`, see [The private values](#the-private-values) |
 | `.github/actions/ecr-public-login` | the login of the jobs that pull from public.ecr.aws: `uses: zebrunner/mcloud-conventions/.github/actions/ecr-public-login@v1`, see [The login to public.ecr.aws](#the-login-to-publicecraws) |
-| `.github/workflows/docker-publish.yml` | the reusable `publish` job of the images: the image of every merge into `develop` to public.ecr.aws, `uses: zebrunner/mcloud-conventions/.github/workflows/docker-publish.yml@v1`, with the push role of the repository, see [The push to public.ecr.aws](#the-push-to-publicecraws) |
+| `.github/workflows/docker-publish.yml` | the reusable `publish` job of the images: the image of every merge into `develop` and of every release to public.ecr.aws, `uses: zebrunner/mcloud-conventions/.github/workflows/docker-publish.yml@v1`, with the push role of the repository, see [The push to public.ecr.aws](#the-push-to-publicecraws) |
+| `.github/workflows/release.yml` | the reusable `release` job of the repositories: the GitHub release of a tag of git, `uses: zebrunner/mcloud-conventions/.github/workflows/release.yml@v1`, see [The releases](#the-releases) |
 
 ## Change a convention or a shared file
 
@@ -23,7 +24,7 @@ The shared conventions, files and checks of the Zebrunner MCloud repositories: [
 2. Merge it: the sync opens (or updates) a pull request in every repository it changes, their CI checks the change there.
 3. Review and merge those pull requests.
 
-A change of `.github/workflows/lint.yml`, `.github/workflows/docker-publish.yml` or of `.github/actions/` reaches the repositories through the tag `v1`: move it to the new commit after the merge (`git tag -f v1 && git push -f origin v1`) when the change is compatible, an incompatible change gets `v2` and the repositories switch to it.
+A change of `.github/workflows/lint.yml`, `.github/workflows/docker-publish.yml`, `.github/workflows/release.yml` or of `.github/actions/` reaches the repositories through the tag `v1`: move it to the new commit after the merge (`git tag -f v1 && git push -f origin v1`) when the change is compatible, an incompatible change gets `v2` and the repositories switch to it.
 
 ## The login to public.ecr.aws
 
@@ -40,14 +41,14 @@ Its ARN is the default `role` of the action; another role is given with `with: r
 
 ## The push to public.ecr.aws
 
-The `publish` job of the images (`.github/workflows/docker-publish.yml`) runs after all the other jobs of CI of a merge into `develop`: each platform of `PLATFORMS` of the `Makefile` of the repository is built by `make push` on a runner of its own (`linux/amd64` on `ubuntu-latest`, `linux/arm64` on `ubuntu-24.04-arm`, free for the public repositories, another platform with QEMU) and pushed by digest, with the cache of GitHub Actions per platform (`PUSH_OUTPUT` and `PUSH_CACHE` of CONVENTIONS.md#makefile; a `Makefile` without `PUSH_OUTPUT` fails the job). The platforms are merged into `public.ecr.aws/zebrunner/<repository>:<version>-develop-<sha>`, `<version>` is the file `VERSION` of the repository (CONVENTIONS.md#versions), `<sha>` the first 7 characters of the commit. Then `<version>-develop-latest` is moved to it, made from the digests of the platforms like the image and not copied from its tag (a rebuild of the same commit, `workflow_dispatch` after a new base image, overwrites that tag and ECR Public can serve its earlier manifest for minutes; retried for up to 150 s: ECR Public serves a manifest just pushed seconds later), only while the commit is the head of `develop`: the merges of a repository run one at a time, a slower run of an older commit does not take the tag back. The pull requests do not push anything.
+The `publish` job of the images (`.github/workflows/docker-publish.yml`) runs after all the other jobs of CI of a merge into `develop`: each platform of `PLATFORMS` of the `Makefile` of the repository is built by `make push` on a runner of its own (`linux/amd64` on `ubuntu-latest`, `linux/arm64` on `ubuntu-24.04-arm`, free for the public repositories, another platform with QEMU) and pushed by digest, with the cache of GitHub Actions per platform (`PUSH_OUTPUT` and `PUSH_CACHE` of CONVENTIONS.md#makefile; a `Makefile` without `PUSH_OUTPUT` fails the job). The platforms are merged into `public.ecr.aws/zebrunner/<repository>:<version>-develop-<sha>`, `<version>` is the file `VERSION` of the repository (CONVENTIONS.md#versions), `<sha>` the first 7 characters of the commit. Then `<version>-develop-latest` is moved to it, made from the digests of the platforms like the image and not copied from its tag (a rebuild of the same commit, `workflow_dispatch` after a new base image, overwrites that tag and ECR Public can serve its earlier manifest for minutes; retried for up to 150 s: ECR Public serves a manifest just pushed seconds later), only while the commit is the head of `develop`: the merges of a repository run one at a time, a slower run of an older commit does not take the tag back. The pull requests do not push anything. A tag of git is a release ([The releases](#the-releases)): the image is `public.ecr.aws/zebrunner/<repository>:<version>`, the tag must be `VERSION` on a commit of `main`, no latest tag is moved and an image of the version that is published already fails the job (never overwritten).
 
-Every repository of an image pushes with a role of its own, `github-actions-ecr-push-<repository>`: its trust policy takes only the jobs of this workflow at `v1` run for the `develop` branch of that repository, and its policy allows the push to the repository of its image only. A job of another workflow (a copy of this one included), of another branch or of another repository is refused, and a repository cannot push the image of another one. The workflow derives the ARN from the name of the repository (`with: role: <ARN>` gives another one).
+Every repository of an image pushes with a role of its own, `github-actions-ecr-push-<repository>`: its trust policy takes only the jobs of this workflow at `v1` run for the `develop` branch or a tag of that repository (only the maintainers create the tags, [The releases](#the-releases)), and its policy allows the push to the repository of its image only. A job of another workflow (a copy of this one included), of another branch or of another repository is refused, and a repository cannot push the image of another one. The workflow derives the ARN from the name of the repository (`with: role: <ARN>` gives another one).
 
 The AWS side (the account `659932254483`), with the provider of [The login to public.ecr.aws](#the-login-to-publicecraws); the claims of GitHub other than `sub` are condition keys of AWS STS for the trust policies (`job_workflow_ref`, `repository_id`, `repository_owner_id`, `ref`):
 
 1. ECR Public (us-east-1), Repositories: every image has its repository, named as the GitHub repository (e.g. `mcloud-dummy`, without `zebrunner/`: it is the alias of the registry, `public.ecr.aws/zebrunner/<repository>`); a push to a missing one fails, create it first.
-2. IAM, Roles, Create role `github-actions-ecr-push-<repository>` (Custom trust policy) with the trust policy below: `<id>` is the id of the GitHub repository (`gh api repos/zebrunner/<repository> --jq .id`), `59013197` the id of the organization. Both forms of the subject are allowed: GitHub gives some repositories the immutable one with the ids (see the pull role). `job_workflow_ref` is this workflow at the tag `v1`; `v2` is another trust policy (the change of the trust comes first).
+2. IAM, Roles, Create role `github-actions-ecr-push-<repository>` (Custom trust policy) with the trust policy below: `<id>` is the id of the GitHub repository (`gh api repos/zebrunner/<repository> --jq .id`), `59013197` the id of the organization. Both forms of the subject are allowed: GitHub gives some repositories the immutable one with the ids (see the pull role). `job_workflow_ref` is this workflow at the tag `v1`; `v2` is another trust policy (the change of the trust comes first). The branch and the tags are `StringLike` (`*` of a tag), the rest `StringEquals`.
 
    ```json
    {
@@ -60,14 +61,18 @@ The AWS side (the account `659932254483`), with the provider of [The login to pu
          "Condition": {
            "StringEquals": {
              "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
-             "token.actions.githubusercontent.com:sub": [
-               "repo:zebrunner/<repository>:ref:refs/heads/develop",
-               "repo:zebrunner@59013197/<repository>@<id>:ref:refs/heads/develop"
-             ],
              "token.actions.githubusercontent.com:repository_id": "<id>",
              "token.actions.githubusercontent.com:repository_owner_id": "59013197",
-             "token.actions.githubusercontent.com:ref": "refs/heads/develop",
              "token.actions.githubusercontent.com:job_workflow_ref": "zebrunner/mcloud-conventions/.github/workflows/docker-publish.yml@refs/tags/v1"
+           },
+           "StringLike": {
+             "token.actions.githubusercontent.com:sub": [
+               "repo:zebrunner/<repository>:ref:refs/heads/develop",
+               "repo:zebrunner@59013197/<repository>@<id>:ref:refs/heads/develop",
+               "repo:zebrunner/<repository>:ref:refs/tags/*",
+               "repo:zebrunner@59013197/<repository>@<id>:ref:refs/tags/*"
+             ],
+             "token.actions.githubusercontent.com:ref": ["refs/heads/develop", "refs/tags/*"]
            }
          }
        }
@@ -104,6 +109,12 @@ The AWS side (the account `659932254483`), with the provider of [The login to pu
 4. Here, Settings, Rules, Rulesets, New tag ruleset: the tags `v*`, Restrict updates and Restrict deletions, the maintainers in the bypass list. The tag `v1` decides what the roles trust, so only the maintainers move it.
 
 The shared role `github-actions-ecr-public-push` of before (one trust policy and one policy `ecr-public-push` for all the repositories) is removed: every repository pushes with its own role only, there is no fallback.
+
+## The releases
+
+A release (CONVENTIONS.md#versions) is a tag of git `<version>` on a merge of `develop` into `main`, `<version>` is the file `VERSION` of the repository. CI of the tag runs all the checks, then the `publish` job pushes the image `<version>` ([The push to public.ecr.aws](#the-push-to-publicecraws)) and the `release` job (`.github/workflows/release.yml`) creates the GitHub release: the title is the tag, the notes are the image and the notes of the pull requests merged since the release before (generated by GitHub). Both jobs check that the tag is `VERSION` and that its commit is on `main` (`identical` or `behind` of the compare with `main`), and change nothing that exists: a published image of the version or its release fails them, a fix is a new version. A failed `release` job after a published image is run again alone (Re-run failed jobs): a new run of the whole workflow fails on the published image.
+
+In every repository, Settings, Rules, Rulesets, New tag ruleset `Protect release tags`: all the tags (`~ALL`), Restrict creations, Restrict updates and Restrict deletions, the maintainers in the bypass list. The push roles trust the tags of the repository, so only the maintainers create them.
 
 ## The private values
 

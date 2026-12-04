@@ -7,6 +7,8 @@ dockerfiles=()
 tools=(ruff)
 # this repository is the source of the shared files
 manifest=""
+# the releases of this repository are the tags v1, v2 of the reusable workflows
+version_file=""
 
 # project_checks: the sync in Python
 project_checks() {
