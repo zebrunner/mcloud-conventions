@@ -1,9 +1,10 @@
 #!/bin/bash
-# Tests of the scripts of .github/workflows/docker-publish.yml, run with make, git, gh, docker and sleep stubs: the tags
-# and the platforms of the image from VERSION and the Makefile (a release of a tag of git), the commit of a release on
-# main, the push role of the repository, the push of a platform by digest (make push), a release that is published
-# already, the merge of the platforms, the move of the latest tag (the copy of the manifest is retried while ECR Public
-# does not serve it yet, the tag is left to a newer commit of the branch).
+# Tests of the scripts of .github/workflows/docker-publish.yml, run with make, git, gh, docker, aws and sleep stubs: the
+# tags and the platforms of the image from VERSION and the Makefile (a release of a tag of git), the catalog of the
+# gallery from .github/gallery/, the commit of a release on main, the push role of the repository, the push of a
+# platform by digest (make push), a release that is published already, the merge of the platforms, the move of the
+# latest tag (the copy of the manifest is retried while ECR Public does not serve it yet, the tag is left to a newer
+# commit of the branch), the page of the gallery.
 source "$(dirname "$0")/lib.sh"
 cd "$REPO" || exit 1
 
@@ -19,12 +20,14 @@ with open(".github/workflows/docker-publish.yml") as file:
     jobs = yaml.safe_load(file)["jobs"]
 for job, name, script in [
     ("prepare", "The tags and the platforms of the image", "tags"),
+    ("prepare", "The catalog of the gallery", "catalog"),
     ("prepare", "The commit of the release is on main", "main"),
     ("prepare", "The push role", "role"),
     ("build", "Build and push the image (make push)", "push"),
     ("publish", "The image of the release is new", "new"),
     ("publish", "Merge the platforms into the image", "merge"),
     ("publish", "Move the latest tag of the branch", "latest"),
+    ("publish", "The page of the gallery", "gallery"),
 ]:
     with open(f"{sys.argv[1]}/{script}.sh", "w") as out:
         out.write(next(step["run"] for step in jobs[job]["steps"] if step.get("name") == name))
@@ -352,5 +355,101 @@ out="$(latest 0 def5678)"
 check "the step succeeds" "0" "$?"
 check "no copy" "" "$(calls docker)"
 check "moved=false" "moved=false" "$(cat "${WORK}/output")"
+
+# catalog <platforms> [<file> <content>]...: the step of the catalog of the gallery in ${WORK}/project with the files
+# of .github/gallery/; no files: no directory
+catalog() {
+  local platforms="$1"
+  shift
+  rm -rf "${WORK}/project"
+  mkdir -p "${WORK}/project"
+  while (($# > 1)); do
+    mkdir -p "${WORK}/project/.github/gallery"
+    printf '%s' "$2" > "${WORK}/project/.github/gallery/$1"
+    shift 2
+  done
+  (cd "${WORK}/project" && run catalog PLATFORMS="$platforms")
+}
+
+section "the catalog of the gallery"
+out="$(catalog linux/amd64,linux/arm64)"
+check "no .github/gallery: the step succeeds" "0" "$?"
+check_contains "no .github/gallery: a notice" \
+  "::notice title=docker-publish::no .github/gallery/, the page of the image in the gallery is left as it is" "$out"
+check "no .github/gallery: no catalog" "" "$(output catalog)"
+out="$(catalog linux/amd64,linux/arm64 description.txt $'An image.\n')"
+check "the description only: the step succeeds" "0" "$?"
+check "the description only: the catalog, no about and usage" \
+  '{"description":"An image.","aboutText":"","usageText":"","architectures":["ARM 64","x86-64"],"operatingSystems":["Linux"]}' \
+  "$(output catalog)"
+catalog linux/amd64 description.txt 'An image.' about.md $'# About\n\nThe `x` image.\n' usage.md $'```bash\ndocker run x\n```\n' > /dev/null
+check "about.md and usage.md, their lines" "# About
+
+The \`x\` image.
+\`\`\`bash
+docker run x
+\`\`\`" "$(output catalog | jq -r '.aboutText, .usageText')"
+check "amd64 only" '["x86-64"]' "$(output catalog | jq -c .architectures)"
+catalog linux/amd64,linux/arm/v7,linux/386,linux/s390x,linux/arm64/v8 description.txt 'An image.' > /dev/null
+check "the architectures of the gallery, the others are left out" '["ARM","ARM 64","x86","x86-64"]' \
+  "$(output catalog | jq -c .architectures)"
+out="$(catalog linux/amd64 description.txt 'An image.' logo.png 'x')"
+check "another file: the step fails" "1" "$?"
+check_contains "another file: the error" \
+  "::error title=docker-publish::.github/gallery/ has description.txt, about.md and usage.md only: .github/gallery/logo.png" "$out"
+check "another file: no catalog" "" "$(output catalog)"
+out="$(catalog linux/amd64 about.md 'About.')"
+check "no description: the step fails" "1" "$?"
+check_contains "no description: the error" \
+  "::error file=.github/gallery/description.txt,title=docker-publish::the short description of the image is empty" "$out"
+out="$(catalog linux/amd64 description.txt $' \n')"
+check "an empty description: the step fails" "1" "$?"
+out="$(catalog linux/amd64 description.txt "$(printf 'a%.0s' {1..1024})")"
+check "a description of 1024 characters: the step succeeds" "0" "$?"
+out="$(catalog linux/amd64 description.txt "$(printf 'a%.0s' {1..1025})")"
+check "a description of 1025 characters: the step fails" "1" "$?"
+check_contains "a description of 1025 characters: the error" \
+  "::error file=.github/gallery/description.txt,title=docker-publish::description.txt has 1025 characters, ECR Public takes 1024" "$out"
+out="$(catalog linux/amd64 description.txt 'An image.' usage.md "$(printf 'a%.0s' {1..25601})")"
+check "a usage of 25601 characters: the step fails" "1" "$?"
+
+# aws: records its arguments and the catalog data of --catalog-data, fails with AWS_FAILS
+stub aws "(IFS='|'; echo \"aws|\$*\") >> '${WORK}/calls.log'
+for arg in \"\$@\"; do
+  [[ \"\$arg\" != file://* ]] || cp \"\${arg#file://}\" '${WORK}/catalog.json'
+done
+if [[ -n \"\$AWS_FAILS\" ]]; then
+  echo 'An error occurred (AccessDeniedException) when calling the PutRepositoryCatalogData operation' >&2
+  exit 254
+fi
+echo '{\"catalogData\": {}}'"
+
+# gallery <env...>: the step of the page of the gallery
+gallery() {
+  rm -rf "${WORK}/runner" "${WORK}/catalog.json"
+  mkdir -p "${WORK}/runner"
+  run gallery IMAGE_REPO=public.ecr.aws/zebrunner/x CATALOG='{"description":"An image."}' AWS_FAILS= "$@"
+}
+
+section "the page of the gallery"
+out="$(gallery)"
+check "the step succeeds" "0" "$?"
+check "the catalog data of the repository" \
+  "ecr-public|put-repository-catalog-data|--repository-name|x|--catalog-data|file://${WORK}/runner/catalog.json" \
+  "$(calls aws)"
+check "the catalog of the prepare job" '{"description":"An image."}' "$(cat "${WORK}/catalog.json" 2> /dev/null)"
+check "updated=true" "updated=true" "$(cat "${WORK}/output")"
+check "no output of aws" "" "$out"
+out="$(gallery AWS_FAILS=1)"
+check "the push role may not set it: the step succeeds" "0" "$?"
+check_contains "the push role may not set it: a warning" \
+  "::warning title=docker-publish::the page of x in the gallery is not updated (ecr-public:PutRepositoryCatalogData of the push role, README.md#the-push-to-publicecraws): An error occurred (AccessDeniedException)" \
+  "$out"
+check "the push role may not set it: updated=false" "updated=false" "$(cat "${WORK}/output")"
+out="$(gallery IMAGE_REPO=registry.example.com/y)"
+check "another registry: the step succeeds" "0" "$?"
+check "another registry: no aws" "" "$(calls aws)"
+check_contains "another registry: a notice" \
+  "::notice title=docker-publish::registry.example.com/y is not in ECR Public, it has no page in the gallery" "$out"
 
 finish

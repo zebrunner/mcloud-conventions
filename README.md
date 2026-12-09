@@ -15,7 +15,7 @@ The shared conventions, files and checks of the Zebrunner MCloud repositories: [
 | `.github/workflows/lint.yml` | the reusable `lint` job of the repositories: `uses: zebrunner/mcloud-conventions/.github/workflows/lint.yml@v1` |
 | `.github/workflows/private-values.yml` | the reusable `private-values` job of the repositories: no private value of the farms (an address, a host, a serial of a device, ...) in the files, the commits and the pull request, `uses: zebrunner/mcloud-conventions/.github/workflows/private-values.yml@v1`, see [The private values](#the-private-values) |
 | `.github/actions/ecr-public-login` | the login of the jobs that pull from public.ecr.aws: `uses: zebrunner/mcloud-conventions/.github/actions/ecr-public-login@v1`, see [The login to public.ecr.aws](#the-login-to-publicecraws) |
-| `.github/workflows/docker-publish.yml` | the reusable `publish` job of the images: the image of every merge into `develop` and of every release to public.ecr.aws, `uses: zebrunner/mcloud-conventions/.github/workflows/docker-publish.yml@v1`, with the push role of the repository, see [The push to public.ecr.aws](#the-push-to-publicecraws) |
+| `.github/workflows/docker-publish.yml` | the reusable `publish` job of the images: the image of every merge into `develop` and of every release to public.ecr.aws, `uses: zebrunner/mcloud-conventions/.github/workflows/docker-publish.yml@v1`, with the push role of the repository, see [The push to public.ecr.aws](#the-push-to-publicecraws); it sets the page of the image in the ECR Public Gallery too, see [The gallery](#the-gallery) |
 | `.github/workflows/release.yml` | the reusable `release` job of the repositories: the GitHub release of a tag of git, `uses: zebrunner/mcloud-conventions/.github/workflows/release.yml@v1`, see [The releases](#the-releases) |
 
 ## Change a convention or a shared file
@@ -80,7 +80,7 @@ The AWS side (the account `659932254483`), with the provider of [The login to pu
    }
    ```
 
-3. The role, Permissions, Create inline policy `ecr-push-<repository>`, JSON: the token of ECR Public and the push to the repository of the image, nothing else.
+3. The role, Permissions, Create inline policy `ecr-push-<repository>`, JSON: the token of ECR Public, the push to the repository of the image and its page in the gallery ([The gallery](#the-gallery)), nothing else.
 
    ```json
    {
@@ -98,7 +98,8 @@ The AWS side (the account `659932254483`), with the provider of [The login to pu
            "ecr-public:InitiateLayerUpload",
            "ecr-public:UploadLayerPart",
            "ecr-public:CompleteLayerUpload",
-           "ecr-public:PutImage"
+           "ecr-public:PutImage",
+           "ecr-public:PutRepositoryCatalogData"
          ],
          "Resource": "arn:aws:ecr-public::659932254483:repository/<repository>"
        }
@@ -109,6 +110,18 @@ The AWS side (the account `659932254483`), with the provider of [The login to pu
 4. Here, Settings, Rules, Rulesets, New tag ruleset: the tags `v*`, Restrict updates and Restrict deletions, the maintainers in the bypass list. The tag `v1` decides what the roles trust, so only the maintainers move it.
 
 The shared role `github-actions-ecr-public-push` of before (one trust policy and one policy `ecr-public-push` for all the repositories) is removed: every repository pushes with its own role only, there is no fallback.
+
+## The gallery
+
+The page of an image in the ECR Public Gallery (`https://gallery.ecr.aws/zebrunner/<repository>`) is kept in its repository, in `.github/gallery/`:
+
+| File | The field of the page | Limit |
+| --- | --- | --- |
+| `description.txt` | the short description, also in the search of the gallery; required | 1024 characters |
+| `about.md` | About, Markdown | 25600 characters |
+| `usage.md` | Usage, Markdown | 25600 characters |
+
+The architectures and the operating systems of the page are the badges of `PLATFORMS` of the `Makefile` (`linux/amd64` is `x86-64` and `Linux`, `linux/arm64` is `ARM 64`, `linux/arm/*` is `ARM`, `linux/386` is `x86`; the others have no badge), so they are always those of the image. The `publish` job of a merge into `develop` checks the files before the push and sets the page (`ecr-public:PutRepositoryCatalogData` of the push role) together with `<version>-develop-latest`, only from the head of `develop`; a release does not change it. A missing or an empty field clears it on the page; a repository without `.github/gallery/` keeps its page as it is. The image is published before the page, so a failed update is a warning of the job, not a failure. `make lint` checks the files too (the shared `tests/lint.sh`), and they are public: no private values in them (CONVENTIONS.md#private-values). The logo of a page is shown for the verified accounts only, the account is not verified: there is no logo.
 
 ## The releases
 

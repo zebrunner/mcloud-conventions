@@ -17,6 +17,8 @@
 # from the digests of the platforms, not copied from the tag of the image, which a rebuilt commit overwrites) only while
 # the commit is still the head of the branch, so a slower run of an older commit does not take it back; the merge and
 # the copy are retried while ECR Public does not serve the pushed manifests yet (tests/docker_publish_test.sh).
+# With the latest tag the page of the repository in the ECR Public Gallery is set from .github/gallery/ of the commit
+# (description.txt, about.md, usage.md) and the platforms of PLATFORMS; a repository without it keeps its page.
 # A tag of git is a release (CONVENTIONS.md#versions): the tag is VERSION and its commit is on main, the image is
 # <version> and no latest tag is moved; an image of the release that is published already is never overwritten.
 # The login uses the push role of the repository, github-actions-ecr-push-<the name of the GitHub repository>: it can push
@@ -64,6 +66,7 @@ jobs:
       image: ${{ steps.tags.outputs.image }}
       platforms: ${{ steps.tags.outputs.platforms }}
       matrix: ${{ steps.tags.outputs.matrix }}
+      catalog: ${{ steps.catalog.outputs.catalog }}
       role: ${{ steps.role.outputs.role }}
     steps:
       - uses: actions/checkout@v7
@@ -126,6 +129,63 @@ jobs:
             echo "platforms=${platforms}"
             echo "matrix=${matrix}"
           } >> "$GITHUB_OUTPUT"
+      - name: The catalog of the gallery
+        id: catalog
+        # a release does not change the page: it is set by the head of the branch
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        env:
+          PLATFORMS: ${{ steps.tags.outputs.platforms }}
+        run: |
+          # the page of the repository in the ECR Public Gallery (README.md#the-gallery), checked before the push
+          dir=.github/gallery
+          if [[ ! -d "$dir" ]]; then
+            echo "::notice title=docker-publish::no ${dir}/, the page of the image in the gallery is left as it is"
+            exit 0
+          fi
+          other="$(find "$dir" -mindepth 1 ! -name description.txt ! -name about.md ! -name usage.md | sort | tr '\n' ' ')"
+          if [[ -n "$other" ]]; then
+            echo "::error title=docker-publish::${dir}/ has description.txt, about.md and usage.md only: ${other}"
+            exit 1
+          fi
+          description="$(cat "${dir}/description.txt" 2> /dev/null || true)"
+          about="$(cat "${dir}/about.md" 2> /dev/null || true)"
+          usage="$(cat "${dir}/usage.md" 2> /dev/null || true)"
+          if [[ -z "${description//[[:space:]]/}" ]]; then
+            echo "::error file=${dir}/description.txt,title=docker-publish::the short description of the image is empty"
+            exit 1
+          fi
+          # limit <file> <characters> <text>: the limits of ECR Public
+          limit() {
+            local length
+            length="$(jq -nr --arg text "$3" '$text | length')"
+            if ((length > $2)); then
+              echo "::error file=${dir}/$1,title=docker-publish::$1 has ${length} characters, ECR Public takes $2"
+              exit 1
+            fi
+          }
+          limit description.txt 1024 "$description"
+          limit about.md 25600 "$about"
+          limit usage.md 25600 "$usage"
+          # the badges of the gallery: ARM, ARM 64, x86, x86-64 and Linux, Windows
+          badges=()
+          for platform in ${PLATFORMS//,/ }; do
+            case "${platform#*/}" in
+            amd64) badges+=("architecture=x86-64") ;;
+            386) badges+=("architecture=x86") ;;
+            arm64 | arm64/*) badges+=("architecture=ARM 64") ;;
+            arm | arm/*) badges+=("architecture=ARM") ;;
+            esac
+            case "${platform%%/*}" in
+            linux) badges+=("system=Linux") ;;
+            windows) badges+=("system=Windows") ;;
+            esac
+          done
+          catalog="$(printf '%s\n' "${badges[@]}" | jq -Rnc --arg description "$description" --arg about "$about" \
+            --arg usage "$usage" '[inputs | select(length > 0) | capture("^(?<kind>[a-z]+)=(?<name>.+)$")] as $badges
+              | {description: $description, aboutText: $about, usageText: $usage,
+                architectures: ([$badges[] | select(.kind == "architecture") | .name] | unique),
+                operatingSystems: ([$badges[] | select(.kind == "system") | .name] | unique)}')"
+          echo "catalog=${catalog}" >> "$GITHUB_OUTPUT"
       - name: The commit of the release is on main
         if: startsWith(github.ref, 'refs/tags/')
         env:
@@ -342,12 +402,41 @@ jobs:
             echo "::notice title=docker-publish::${GITHUB_REF_NAME} is at ${head} now, ${LATEST} is left to its run"
             echo "moved=false" >> "$GITHUB_OUTPUT"
           fi
+      - name: The page of the gallery
+        id: gallery
+        if: steps.latest.outputs.moved == 'true' && needs.prepare.outputs.catalog != ''
+        env:
+          IMAGE_REPO: ${{ needs.prepare.outputs.image-repo }}
+          CATALOG: ${{ needs.prepare.outputs.catalog }}
+          AWS_REGION: us-east-1
+          AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
+          AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
+          AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
+        run: |
+          # the catalog data of the repository of public.ecr.aws/<alias>/<repository> (README.md#the-gallery); the image
+          # is published already, so a failure is a warning
+          if [[ "$IMAGE_REPO" != public.ecr.aws/*/* ]]; then
+            echo "::notice title=docker-publish::${IMAGE_REPO} is not in ECR Public, it has no page in the gallery"
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          repository="${IMAGE_REPO#public.ecr.aws/*/}"
+          printf '%s\n' "$CATALOG" > "${RUNNER_TEMP}/catalog.json"
+          if out="$(aws ecr-public put-repository-catalog-data --repository-name "$repository" \
+            --catalog-data "file://${RUNNER_TEMP}/catalog.json" 2>&1 > /dev/null)"; then
+            echo "updated=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning title=docker-publish::the page of ${repository} in the gallery is not updated" \
+              "(ecr-public:PutRepositoryCatalogData of the push role, README.md#the-push-to-publicecraws): ${out}"
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: Job summary
         env:
           IMAGE: ${{ needs.prepare.outputs.image }}
           LATEST: ${{ needs.prepare.outputs.image-repo }}:${{ needs.prepare.outputs.latest }}
           PLATFORMS: ${{ needs.prepare.outputs.platforms }}
           MOVED: ${{ steps.latest.outputs.moved }}
+          GALLERY: ${{ steps.gallery.outputs.updated }}
         run: |
           {
             if [[ "$GITHUB_REF" == refs/tags/* ]]; then
@@ -358,5 +447,8 @@ jobs:
             echo "- \`${IMAGE}\` (${PLATFORMS//,/, })"
             if [[ "$MOVED" == true ]]; then
               echo "- \`${LATEST}\`"
+            fi
+            if [[ "$GALLERY" == true ]]; then
+              echo "- the page of the gallery is updated"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
