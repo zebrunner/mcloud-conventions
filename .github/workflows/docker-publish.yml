@@ -9,21 +9,23 @@
 #         contents: read
 #         id-token: write
 #       uses: zebrunner/mcloud-conventions/.github/workflows/docker-publish.yml@v1
-# `make push` of the repository builds and pushes <version>-<branch>-<sha> (the first 7 characters of the commit),
-# <version> is the file VERSION of the repository, the release in work (CONVENTIONS.md#versions). Each platform of
-# PLATFORMS of the Makefile is built on a runner of its own (arm64 on an arm64 runner, no QEMU) and pushed by digest
-# (PUSH_OUTPUT of make push, its cache in PUSH_CACHE), then the platforms are merged into the image; a Makefile without
-# PUSH_OUTPUT is refused (CONVENTIONS.md#makefile). The tag <version>-<branch>-latest is moved to the image (made
-# from the digests of the platforms, not copied from the tag of the image, which a rebuilt commit overwrites) only while
-# the commit is still the head of the branch, so a slower run of an older commit does not take it back; the merge and
-# the copy are retried while ECR Public does not serve the pushed manifests yet (tests/docker_publish_test.sh).
+# `make push` of the repository builds <version>-<branch>-<sha> (the first 7 characters of the commit, the version label
+# of the image), <version> is the file VERSION of the repository, the release in work (CONVENTIONS.md#versions). Each
+# platform of PLATFORMS of the Makefile is built on a runner of its own (arm64 on an arm64 runner, no QEMU) and pushed by
+# digest (PUSH_OUTPUT of make push, its cache in PUSH_CACHE); a Makefile without PUSH_OUTPUT is refused
+# (CONVENTIONS.md#makefile). The platforms of a branch are merged into its only tag, <version>-<branch>-latest, only
+# while the commit is still the head of the branch, so a slower run of an older commit does not take it back; the merge
+# is retried while ECR Public does not serve the pushed manifests yet (tests/docker_publish_test.sh). Then the earlier
+# images of the branch are deleted: its other tags (<version>-<branch>-<sha> of before, <version>-<branch>-latest of
+# another version), the untagged indexes and the untagged manifests of a day ago that no tagged image references; the
+# releases and the other tags are never deleted.
 # With the latest tag the page of the repository in the ECR Public Gallery is set from .github/gallery/ of the commit
 # (description.txt, about.md, usage.md) and the platforms of PLATFORMS; a repository without it keeps its page.
 # A tag of git is a release (CONVENTIONS.md#versions): the tag is VERSION and its commit is on main, the image is
-# <version> and no latest tag is moved; an image of the release that is published already is never overwritten.
-# The login uses the push role of the repository, github-actions-ecr-push-<the name of the GitHub repository>: it can push
-# only the image of its repository and only from this workflow at v1 on develop or on a tag of git
-# (README.md#the-push-to-publicecraws).
+# <version>, no latest tag is moved and nothing is deleted; an image of the release that is published already is never
+# overwritten. The login uses the push role of the repository, github-actions-ecr-push-<the name of the GitHub
+# repository>: it can push and delete only the images of its repository and only from this workflow at v1 on develop or
+# on a tag of git (README.md#the-push-to-publicecraws).
 # The tag v1 is moved to a compatible change of this workflow, an incompatible one gets v2 (README.md).
 name: docker-publish
 
@@ -46,7 +48,7 @@ on:
         default: 60
     outputs:
       image:
-        description: the pushed image, <image-repo>:<version>-<branch>-<sha>
+        description: the pushed image, <image-repo>:<version> of a release, <image-repo>:<version>-<branch>-latest of a branch
         value: ${{ jobs.publish.outputs.image }}
       latest:
         description: "`true` when <version>-<branch>-latest was moved to the image (never for a release)"
@@ -96,6 +98,7 @@ jobs:
             tag="$version"
             latest=""
           else
+            # a branch: the commit is the version label of the image, its only tag is the latest one
             tag="${version}-${GITHUB_REF_NAME}-${GITHUB_SHA::7}"
             latest="${version}-${GITHUB_REF_NAME}-latest"
           fi
@@ -125,7 +128,7 @@ jobs:
             echo "image-repo=${image_repo}"
             echo "tag=${tag}"
             echo "latest=${latest}"
-            echo "image=${image_repo}:${tag}"
+            echo "image=${image_repo}:${latest:-$tag}"
             echo "platforms=${platforms}"
             echo "matrix=${matrix}"
           } >> "$GITHUB_OUTPUT"
@@ -297,7 +300,7 @@ jobs:
       id-token: write
     outputs:
       image: ${{ needs.prepare.outputs.image }}
-      latest: ${{ steps.latest.outputs.moved }}
+      latest: ${{ steps.merge.outputs.moved }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -341,9 +344,11 @@ jobs:
             exit 1
           fi
       - name: Merge the platforms into the image
+        id: merge
         env:
           IMAGE_REPO: ${{ needs.prepare.outputs.image-repo }}
           IMAGE: ${{ needs.prepare.outputs.image }}
+          LATEST: ${{ needs.prepare.outputs.latest }}
           PLATFORMS: ${{ needs.prepare.outputs.platforms }}
         run: |
           sources=()
@@ -355,8 +360,15 @@ jobs:
             fi
             sources+=("${IMAGE_REPO}@${digest}")
           done
-          # the sources of the latest tag too: a tag read back can be the earlier image of a rebuilt commit
-          printf '%s\n' "${sources[@]}" > "${RUNNER_TEMP}/sources"
+          # a branch has the image of its head only: a slower run of an older commit does not take the latest tag back
+          if [[ -n "$LATEST" ]]; then
+            head="$(git ls-remote --heads origin "$GITHUB_REF" | cut -f 1)"
+            if [[ "$head" != "$GITHUB_SHA" ]]; then
+              echo "::notice title=docker-publish::${GITHUB_REF_NAME} is at ${head} now, ${IMAGE} is left to its run"
+              echo "moved=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
           # one platform is tagged as it is, as make push pushes it; more of them get an index
           options=(--tag "$IMAGE")
           ((${#sources[@]} > 1)) || options+=(--prefer-index=false)
@@ -371,40 +383,10 @@ jobs:
             sleep $((attempt * 10))
             attempt=$((attempt + 1))
           done
-      - name: Move the latest tag of the branch
-        id: latest
-        if: needs.prepare.outputs.latest != ''
-        env:
-          IMAGE: ${{ needs.prepare.outputs.image }}
-          LATEST: ${{ needs.prepare.outputs.image-repo }}:${{ needs.prepare.outputs.latest }}
-        run: |
-          head="$(git ls-remote --heads origin "$GITHUB_REF" | cut -f 1)"
-          if [[ "$head" == "$GITHUB_SHA" ]]; then
-            # the same manifest from the digests of the merge, not from the tag of the image: a rebuild of the same
-            # commit (workflow_dispatch, a new base image) overwrites that tag, and ECR Public can serve its earlier
-            # manifest for minutes. ECR Public serves a manifest just pushed seconds later ("not found"): 6 attempts
-            # within 150 s
-            mapfile -t sources < "${RUNNER_TEMP}/sources"
-            options=(--tag "$LATEST")
-            ((${#sources[@]} > 1)) || options+=(--prefer-index=false)
-            attempt=1
-            until docker buildx imagetools create "${options[@]}" "${sources[@]}"; do
-              if ((attempt == 6)); then
-                echo "::error title=docker-publish::${IMAGE} is not copied to ${LATEST} after ${attempt} attempts"
-                exit 1
-              fi
-              echo "::warning title=docker-publish::the copy to ${LATEST} failed (attempt ${attempt}), retried in $((attempt * 10)) s"
-              sleep $((attempt * 10))
-              attempt=$((attempt + 1))
-            done
-            echo "moved=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::notice title=docker-publish::${GITHUB_REF_NAME} is at ${head} now, ${LATEST} is left to its run"
-            echo "moved=false" >> "$GITHUB_OUTPUT"
-          fi
+          [[ -z "$LATEST" ]] || echo "moved=true" >> "$GITHUB_OUTPUT"
       - name: The page of the gallery
         id: gallery
-        if: steps.latest.outputs.moved == 'true' && needs.prepare.outputs.catalog != ''
+        if: steps.merge.outputs.moved == 'true' && needs.prepare.outputs.catalog != ''
         env:
           IMAGE_REPO: ${{ needs.prepare.outputs.image-repo }}
           CATALOG: ${{ needs.prepare.outputs.catalog }}
@@ -430,25 +412,127 @@ jobs:
               "(ecr-public:PutRepositoryCatalogData of the push role, README.md#the-push-to-publicecraws): ${out}"
             echo "updated=false" >> "$GITHUB_OUTPUT"
           fi
+      - name: Delete the earlier images of the branch
+        id: cleanup
+        if: steps.merge.outputs.moved == 'true'
+        env:
+          IMAGE_REPO: ${{ needs.prepare.outputs.image-repo }}
+          LATEST: ${{ needs.prepare.outputs.latest }}
+          AWS_REGION: us-east-1
+          AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
+          AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
+          AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
+        run: |
+          # the repository keeps the releases, the latest tag of the branch and the other tags (README.md#the-push-to-publicecraws):
+          # the other tags of the branch are deleted, then the untagged indexes (a moved latest tag leaves its index),
+          # then the untagged manifests that no tagged index references, pushed a day ago (the platforms of a build
+          # that runs now are not merged yet). The image is published already, so a failure is a warning
+          if [[ "$IMAGE_REPO" != public.ecr.aws/*/* ]]; then
+            echo "::notice title=docker-publish::${IMAGE_REPO} is not in ECR Public, its earlier images are left as they are"
+            exit 0
+          fi
+          repository="${IMAGE_REPO#public.ecr.aws/*/}"
+          images="${RUNNER_TEMP}/images.json"
+          result="${RUNNER_TEMP}/deleted.json"
+          errors="${RUNNER_TEMP}/aws.err"
+          role="ecr-public:DescribeImages and ecr-public:BatchDeleteImage of the push role, README.md#the-push-to-publicecraws"
+          deleted=0
+          # fail <message>: the warning of a failed deletion, the step succeeds
+          fail() {
+            echo "::warning title=docker-publish::the earlier images of ${GITHUB_REF_NAME} in ${repository} are not deleted: $*"
+            echo "deleted=${deleted}" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+          # describe: the images of the repository in $images
+          describe() {
+            aws ecr-public describe-images --repository-name "$repository" --output json > "$images" 2> "$errors" \
+              || fail "$(cat "$errors") (${role})"
+          }
+          # delete <imageTag|imageDigest> <value>...: batch-delete-image, 100 images at a time; an image is deleted with
+          # its last tag
+          delete() {
+            local kind="$1" failures
+            shift
+            while (($#)); do
+              printf '%s\n' "${@:1:100}" | jq -Rn --arg kind "$kind" '[inputs | {($kind): .}]' > "${RUNNER_TEMP}/image-ids.json"
+              aws ecr-public batch-delete-image --repository-name "$repository" \
+                --image-ids "file://${RUNNER_TEMP}/image-ids.json" --output json > "$result" 2> "$errors" || fail "$(cat "$errors") (${role})"
+              deleted=$((deleted + $(jq '.imageIds | length' "$result")))
+              failures="$(jq -r '[.failures[]? | "\(.imageId.imageTag // .imageId.imageDigest): \(.failureCode)"] | join(", ")' "$result")"
+              [[ -z "$failures" ]] || echo "::warning title=docker-publish::not deleted from ${repository}: ${failures}"
+              shift $(($# < 100 ? $# : 100))
+            done
+          }
+          # pick <jq filter>: the lines of the filter on the images in ${RUNNER_TEMP}/picked, a failure stops the deletion
+          pick() {
+            jq -r --argjson referenced "$(printf '%s\n' "${referenced[@]}" | jq -Rn '[inputs | select(. != "")]')" \
+              --argjson before "$(($(date +%s) - 86400))" '
+              # the time of a push: ISO 8601 with the offset of a time zone, or seconds
+              def seconds: if type == "number" then . else sub("\\.[0-9]+"; "") | if test("[+-][0-9]{2}:[0-9]{2}$")
+                then (.[0:19] + "Z" | fromdateiso8601) - ((.[19:20] + "1" | tonumber) * ((.[20:22] | tonumber) * 3600 + (.[23:25] | tonumber) * 60))
+                else fromdateiso8601 end end;
+              def tagged: (.imageTags // []) != [];
+              def list: .imageManifestMediaType
+                | IN("application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json");
+              .imageDetails[] | '"$1" "$images" > "${RUNNER_TEMP}/picked" 2> "$errors" || fail "jq: $(cat "$errors")"
+          }
+          referenced=()
+          describe
+          # the tags of the branch: <version>-<branch>-<sha> and <version>-<branch>-latest of another version
+          tags=()
+          pick '.imageTags[]?'
+          while read -r tag; do
+            if [[ "$tag" != "$LATEST" && "$tag" =~ ^[0-9]+(\.[0-9]+)*-(.+)-([0-9a-f]{7}|latest)$ \
+              && "${BASH_REMATCH[2]}" == "$GITHUB_REF_NAME" ]]; then
+              tags+=("$tag")
+            fi
+          done < "${RUNNER_TEMP}/picked"
+          if ((${#tags[@]})); then
+            delete imageTag "${tags[@]}"
+            describe
+          fi
+          # the manifests of the platforms of the tagged indexes are kept
+          pick 'select(tagged and list) | .imageDigest'
+          mapfile -t digests < "${RUNNER_TEMP}/picked"
+          for digest in "${digests[@]}"; do
+            raw="$(docker buildx imagetools inspect --raw "${IMAGE_REPO}@${digest}" 2>&1)" || fail "$raw"
+            platforms="$(jq -r '.manifests[].digest' <<< "$raw" 2>&1)" || fail "the index ${digest}: ${platforms}"
+            mapfile -t -O "${#referenced[@]}" referenced <<< "$platforms"
+          done
+          pick 'select((tagged | not) and list) | .imageDigest'
+          mapfile -t indexes < "${RUNNER_TEMP}/picked"
+          ((${#indexes[@]} == 0)) || delete imageDigest "${indexes[@]}"
+          # shellcheck disable=SC2016 # the variables of jq
+          pick 'select((tagged | not) and (list | not) and (.imageDigest | IN($referenced[]) | not)
+            and (.imagePushedAt | seconds) < $before) | .imageDigest'
+          mapfile -t manifests < "${RUNNER_TEMP}/picked"
+          ((${#manifests[@]} == 0)) || delete imageDigest "${manifests[@]}"
+          echo "deleted=${deleted}" >> "$GITHUB_OUTPUT"
       - name: Job summary
         env:
           IMAGE: ${{ needs.prepare.outputs.image }}
-          LATEST: ${{ needs.prepare.outputs.image-repo }}:${{ needs.prepare.outputs.latest }}
+          TAG: ${{ needs.prepare.outputs.tag }}
           PLATFORMS: ${{ needs.prepare.outputs.platforms }}
-          MOVED: ${{ steps.latest.outputs.moved }}
+          MOVED: ${{ steps.merge.outputs.moved }}
           GALLERY: ${{ steps.gallery.outputs.updated }}
+          DELETED: ${{ steps.cleanup.outputs.deleted }}
         run: |
           {
             if [[ "$GITHUB_REF" == refs/tags/* ]]; then
               echo "### The image of the release ${GITHUB_REF_NAME}"
+              echo "- \`${IMAGE}\` (${PLATFORMS//,/, })"
             else
               echo "### The image of ${GITHUB_REF_NAME}"
-            fi
-            echo "- \`${IMAGE}\` (${PLATFORMS//,/, })"
-            if [[ "$MOVED" == true ]]; then
-              echo "- \`${LATEST}\`"
+              if [[ "$MOVED" == true ]]; then
+                echo "- \`${IMAGE}\` (${PLATFORMS//,/, }), the version label \`${TAG}\`"
+              else
+                echo "- not published: ${GITHUB_REF_NAME} is at a newer commit"
+              fi
             fi
             if [[ "$GALLERY" == true ]]; then
               echo "- the page of the gallery is updated"
+            fi
+            if [[ -n "$DELETED" ]]; then
+              echo "- ${DELETED} earlier images and tags of ${GITHUB_REF_NAME} are deleted"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
