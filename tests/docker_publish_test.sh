@@ -2,9 +2,9 @@
 # Tests of the scripts of .github/workflows/docker-publish.yml, run with make, git, gh, docker, aws and sleep stubs: the
 # tags and the platforms of the image from VERSION and the Makefile (a release of a tag of git), the catalog of the
 # gallery from .github/gallery/, the commit of a release on main, the push role of the repository, the push of a
-# platform by digest (make push), a release that is published already, the merge of the platforms, the move of the
-# latest tag (the copy of the manifest is retried while ECR Public does not serve it yet, the tag is left to a newer
-# commit of the branch), the page of the gallery.
+# platform by digest (make push), a release that is published already, the merge of the platforms (retried while ECR
+# Public does not serve them yet, the latest tag of a branch is left to a newer commit), the page of the gallery, the
+# deletion of the earlier images of the branch.
 source "$(dirname "$0")/lib.sh"
 cd "$REPO" || exit 1
 
@@ -26,8 +26,8 @@ for job, name, script in [
     ("build", "Build and push the image (make push)", "push"),
     ("publish", "The image of the release is new", "new"),
     ("publish", "Merge the platforms into the image", "merge"),
-    ("publish", "Move the latest tag of the branch", "latest"),
     ("publish", "The page of the gallery", "gallery"),
+    ("publish", "Delete the earlier images of the branch", "cleanup"),
 ]:
     with open(f"{sys.argv[1]}/{script}.sh", "w") as out:
         out.write(next(step["run"] for step in jobs[job]["steps"] if step.get("name") == name))
@@ -107,12 +107,12 @@ section "the tags"
 project linux/amd64,linux/arm64
 out="$(tags)"
 check "the step succeeds" "0" "$?"
-check "the image" "public.ecr.aws/zebrunner/x:3.1-develop-abc1234" "$(output image)"
+check "the image is the latest tag" "public.ecr.aws/zebrunner/x:3.1-develop-latest" "$(output image)"
 check "the repository of the image" "public.ecr.aws/zebrunner/x" "$(output image-repo)"
-check "the tag" "3.1-develop-abc1234" "$(output tag)"
+check "the tag of the build: the version label of the commit" "3.1-develop-abc1234" "$(output tag)"
 check "the latest tag" "3.1-develop-latest" "$(output latest)"
 tags IMAGE_REPO=registry.example.com/y > /dev/null
-check "the input image-repo" "registry.example.com/y:3.1-develop-abc1234" "$(output image)"
+check "the input image-repo" "registry.example.com/y:3.1-develop-latest" "$(output image)"
 out="$(tags GITHUB_REF=refs/pull/1/merge GITHUB_REF_NAME=1/merge)"
 check "a pull request: the step fails" "1" "$?"
 check_contains "a pull request: the error" \
@@ -264,8 +264,8 @@ check "the lookup fails: the step fails" "1" "$?"
 check_contains "the lookup fails: the error" \
   "::error title=docker-publish::public.ecr.aws/zebrunner/x:3.1 is not checked, a release is never overwritten: ERROR: unexpected status from HEAD request: 429 Too Many Requests" "$out"
 
-# merge <failures> <platforms> <digests...>: the step of the merge with the digests of the platforms (linux-amd64,
-# linux-arm64 in this order)
+# merge <failures> <platforms> <digests...>: the step of the merge of a branch with the digests of the platforms
+# (linux-amd64, linux-arm64 in this order); IMAGE, LATEST and HEAD_SHA of the environment of the caller
 merge() {
   rm -rf "${WORK}/runner"
   mkdir -p "${WORK}/runner/digests"
@@ -275,86 +275,57 @@ merge() {
     i=$((i + 1))
   done
   run merge FAILURES="$1" PLATFORMS="$2" IMAGE_REPO=public.ecr.aws/zebrunner/x \
-    IMAGE=public.ecr.aws/zebrunner/x:3.1-develop-abc1234
+    IMAGE="${IMAGE:-public.ecr.aws/zebrunner/x:3.1-develop-latest}" LATEST="${LATEST-3.1-develop-latest}" \
+    HEAD_SHA="${HEAD_SHA:-abc1234def}" ${REF:+GITHUB_REF="$REF" GITHUB_REF_NAME="${REF#refs/tags/}"}
 }
 
-section "the merge of the platforms"
+section "the merge of the platforms of a branch"
 out="$(merge 0 linux/amd64,linux/arm64 "$digest_a" "$digest_b")"
 check "the step succeeds" "0" "$?"
-check "one index of the platforms in their order" \
-  "buildx|imagetools|create|--tag|public.ecr.aws/zebrunner/x:3.1-develop-abc1234|public.ecr.aws/zebrunner/x@${digest_a}|public.ecr.aws/zebrunner/x@${digest_b}" \
+check "one index of the platforms in their order, the latest tag only" \
+  "buildx|imagetools|create|--tag|public.ecr.aws/zebrunner/x:3.1-develop-latest|public.ecr.aws/zebrunner/x@${digest_a}|public.ecr.aws/zebrunner/x@${digest_b}" \
   "$(calls docker)"
-check "the sources for the latest tag" "public.ecr.aws/zebrunner/x@${digest_a}
-public.ecr.aws/zebrunner/x@${digest_b}" "$(cat "${WORK}/runner/sources" 2> /dev/null)"
+check "moved=true" "moved=true" "$(cat "${WORK}/output")"
+check "no wait" "" "$(calls sleep)"
 merge 0 linux/amd64 "$digest_a" > /dev/null
 check "one platform: its manifest is tagged" \
-  "buildx|imagetools|create|--tag|public.ecr.aws/zebrunner/x:3.1-develop-abc1234|--prefer-index=false|public.ecr.aws/zebrunner/x@${digest_a}" \
+  "buildx|imagetools|create|--tag|public.ecr.aws/zebrunner/x:3.1-develop-latest|--prefer-index=false|public.ecr.aws/zebrunner/x@${digest_a}" \
   "$(calls docker)"
 out="$(merge 0 linux/amd64,linux/arm64 "$digest_a")"
 check "a platform without its digest: the step fails" "1" "$?"
 check_contains "a platform without its digest: the error" "::error title=docker-publish::no digest of linux/arm64 from its build: ''" "$out"
 check "a platform without its digest: no merge" "" "$(calls docker)"
+
+section "a newer commit of the branch"
+out="$(HEAD_SHA=def5678 merge 0 linux/amd64,linux/arm64 "$digest_a" "$digest_b")"
+check "the step succeeds" "0" "$?"
+check "no merge" "" "$(calls docker)"
+check "moved=false" "moved=false" "$(cat "${WORK}/output")"
+check_contains "a notice" \
+  "::notice title=docker-publish::develop is at def5678 now, public.ecr.aws/zebrunner/x:3.1-develop-latest is left to its run" "$out"
+
+section "the merge of a release"
+out="$(IMAGE=public.ecr.aws/zebrunner/x:3.1 LATEST='' REF=refs/tags/3.1 HEAD_SHA=def5678 merge 0 linux/amd64,linux/arm64 "$digest_a" "$digest_b")"
+check "the step succeeds" "0" "$?"
+check "the image of the version, whatever the head of develop" \
+  "buildx|imagetools|create|--tag|public.ecr.aws/zebrunner/x:3.1|public.ecr.aws/zebrunner/x@${digest_a}|public.ecr.aws/zebrunner/x@${digest_b}" \
+  "$(calls docker)"
+check "no moved" "" "$(cat "${WORK}/output")"
+
+section "ECR Public does not serve the platforms yet"
 out="$(merge 2 linux/amd64,linux/arm64 "$digest_a" "$digest_b")"
-check "ECR Public does not serve a platform yet: merged on the third attempt" "0" "$?"
+check "merged on the third attempt" "0" "$?"
+check "three merges" "3" "$(calls docker | wc -l | tr -d ' ')"
 check "the waits grow" "10
 20" "$(calls sleep)"
-check_contains "a failed attempt is a warning" "::warning title=docker-publish::the merge into public.ecr.aws/zebrunner/x:3.1-develop-abc1234 failed (attempt 1), retried in 10 s" "$out"
+check_contains "a failed attempt is a warning" "::warning title=docker-publish::the merge into public.ecr.aws/zebrunner/x:3.1-develop-latest failed (attempt 1), retried in 10 s" "$out"
+check "moved=true after the retries" "moved=true" "$(cat "${WORK}/output")"
 out="$(merge 100 linux/amd64,linux/arm64 "$digest_a" "$digest_b")"
 check "the platforms are never served: the step fails" "1" "$?"
 check "six merges" "6" "$(calls docker | wc -l | tr -d ' ')"
-check_contains "the platforms are never served: the error" "::error title=docker-publish::linux/amd64,linux/arm64 are not merged into public.ecr.aws/zebrunner/x:3.1-develop-abc1234 after 6 attempts" "$out"
-
-# latest <failures> [<head of the branch>] [<sources...>]: the step of the latest tag with the sources of the merge (two
-# platforms by default)
-latest() {
-  local failures="$1" head="${2:-abc1234def}"
-  shift 2 2> /dev/null || shift
-  rm -rf "${WORK}/runner"
-  mkdir -p "${WORK}/runner"
-  if (($#)); then
-    printf '%s\n' "$@" > "${WORK}/runner/sources"
-  else
-    printf '%s\n' "public.ecr.aws/zebrunner/x@${digest_a}" "public.ecr.aws/zebrunner/x@${digest_b}" > "${WORK}/runner/sources"
-  fi
-  run latest FAILURES="$failures" HEAD_SHA="$head" IMAGE=public.ecr.aws/zebrunner/x:3.1-develop-abc1234 \
-    LATEST=public.ecr.aws/zebrunner/x:3.1-develop-latest
-}
-
-section "the copy of the manifest"
-out="$(latest 0)"
-check "the tag is moved" "0" "$?"
-check "one index from the digests of the merge, not from the tag of the image (a rebuilt commit)" \
-  "buildx|imagetools|create|--tag|public.ecr.aws/zebrunner/x:3.1-develop-latest|public.ecr.aws/zebrunner/x@${digest_a}|public.ecr.aws/zebrunner/x@${digest_b}" \
-  "$(calls docker)"
-check "moved=true" "moved=true" "$(cat "${WORK}/output")"
-check "no wait" "" "$(calls sleep)"
-latest 0 abc1234def "public.ecr.aws/zebrunner/x@${digest_a}" > /dev/null
-check "one platform: its manifest is tagged" \
-  "buildx|imagetools|create|--tag|public.ecr.aws/zebrunner/x:3.1-develop-latest|--prefer-index=false|public.ecr.aws/zebrunner/x@${digest_a}" \
-  "$(calls docker)"
-
-section "ECR Public does not serve the pushed manifest yet"
-out="$(latest 2)"
-check "the tag is moved on the third attempt" "0" "$?"
-check "three copies" "3" "$(calls docker | wc -l | tr -d ' ')"
-check "the waits grow" "10
-20" "$(calls sleep)"
-check_contains "a failed attempt is a warning" "::warning title=docker-publish::the copy to public.ecr.aws/zebrunner/x:3.1-develop-latest failed (attempt 1), retried in 10 s" "$out"
-check "moved=true after the retries" "moved=true" "$(cat "${WORK}/output")"
-
-section "the manifest is never served"
-out="$(latest 100)"
-check "the step fails" "1" "$?"
-check "six copies" "6" "$(calls docker | wc -l | tr -d ' ')"
 check "150 s of waits" "150" "$(calls sleep | awk '{ sum += $1 } END { print sum }')"
-check_contains "the error" "::error title=docker-publish::public.ecr.aws/zebrunner/x:3.1-develop-abc1234 is not copied to public.ecr.aws/zebrunner/x:3.1-develop-latest after 6 attempts" "$out"
+check_contains "the platforms are never served: the error" "::error title=docker-publish::linux/amd64,linux/arm64 are not merged into public.ecr.aws/zebrunner/x:3.1-develop-latest after 6 attempts" "$out"
 check "no moved=true" "" "$(cat "${WORK}/output")"
-
-section "a newer commit of the branch"
-out="$(latest 0 def5678)"
-check "the step succeeds" "0" "$?"
-check "no copy" "" "$(calls docker)"
-check "moved=false" "moved=false" "$(cat "${WORK}/output")"
 
 # catalog <platforms> [<file> <content>]...: the step of the catalog of the gallery in ${WORK}/project with the files
 # of .github/gallery/; no files: no directory
@@ -451,5 +422,144 @@ check "another registry: the step succeeds" "0" "$?"
 check "another registry: no aws" "" "$(calls aws)"
 check_contains "another registry: a notice" \
   "::notice title=docker-publish::registry.example.com/y is not in ECR Public, it has no page in the gallery" "$out"
+
+# the images of the cleanup: ${WORK}/describe-1.json before the deletion of the tags, ${WORK}/describe-2.json after it;
+# old: pushed two days ago, new: now (an offset of the time zone, seconds or UTC)
+old_plus="$(jq -rn 'now - 172800 + 3600 | strftime("%Y-%m-%dT%H:%M:%S.123000+01:00")')"
+old_utc="$(jq -rn 'now - 172800 | todate')"
+old_seconds="$(jq -n 'now - 172800 | floor')"
+new_minus="$(jq -rn 'now - 18000 | strftime("%Y-%m-%dT%H:%M:%S.5-05:00")')"
+new_plus="$(jq -rn 'now + 3600 | strftime("%Y-%m-%dT%H:%M:%S+01:00")')"
+index_type=application/vnd.oci.image.index.v1+json
+list_type=application/vnd.docker.distribution.manifest.list.v2+json
+manifest_type=application/vnd.oci.image.manifest.v1+json
+# image <digest> <type> <pushed> [<tags...>]: an image of describe-images
+image() {
+  jq -cn --arg digest "$1" --arg type "$2" --argjson pushed "$(jq -n --arg p "$3" '$p | tonumber? // $p')" \
+    '{imageDigest: $digest, imageManifestMediaType: $type, imagePushedAt: $pushed}
+      + (if $ARGS.positional == [] then {} else {imageTags: $ARGS.positional} end)' --args "${@:4}"
+}
+# the images that stay after the deletion of the tags
+kept() {
+  image sha256:latest "$index_type" "$new_plus" 3.1-develop-latest
+  image sha256:release "$list_type" "$old_utc" 3.0
+  image sha256:mixed "$index_type" "$old_utc" 3.0.1
+  image sha256:beta "$manifest_type" "$old_utc" 2.0-beta2-1f7b0fd 3.1-feature-latest 3.1-develop
+  image sha256:moved "$index_type" "$old_plus"
+  image sha256:p-latest "$manifest_type" "$new_plus"
+  image sha256:p-release "$manifest_type" "$old_seconds"
+  image sha256:p-mixed "$manifest_type" "$old_utc"
+  image sha256:p-moved "$manifest_type" "$old_plus"
+  image sha256:p-sha "$manifest_type" "$old_utc"
+  image sha256:p-build "$manifest_type" "$new_minus"
+  image sha256:p-orphan "$manifest_type" "$old_seconds"
+}
+{
+  kept
+  image sha256:sha "$index_type" "$old_utc" 3.1-develop-1111111
+  image sha256:other "$index_type" "$old_utc" 3.0-develop-latest
+} | jq -s '{imageDetails: .}' > "${WORK}/describe-1.json"
+kept | jq -s '{imageDetails: .}' > "${WORK}/describe-2.json"
+mkdir -p "${WORK}/manifests"
+# manifest <digest> <platforms...>: the index of a tagged image for docker buildx imagetools inspect --raw
+manifest() {
+  jq -n '{manifests: [$ARGS.positional[] | {digest: .}]}' --args "${@:2}" > "${WORK}/manifests/$1"
+}
+manifest sha256:latest sha256:p-latest
+manifest sha256:release sha256:p-release
+manifest sha256:mixed sha256:p-mixed
+
+# aws: describe-images prints ${WORK}/describe-<n>.json of the n-th call (the last one after), fails with DESCRIBE_FAILS;
+# batch-delete-image records its image ids, deletes them but those of DELETE_FAILS, fails with DELETE_ERROR
+stub aws "(IFS='|'; echo \"aws|\$*\") >> '${WORK}/calls.log'
+case \"\$2\" in
+describe-images)
+  [[ -z \"\$DESCRIBE_FAILS\" ]] || { echo 'An error occurred (AccessDeniedException) when calling the DescribeImages operation' >&2; exit 254; }
+  n=\$(( \$(cat '${WORK}/describes' 2> /dev/null || echo 0) + 1 ))
+  echo \"\$n\" > '${WORK}/describes'
+  cat '${WORK}/describe-'\"\$(( n > 2 ? 2 : n ))\".json
+  ;;
+batch-delete-image)
+  [[ -z \"\$DELETE_ERROR\" ]] || { echo 'An error occurred (AccessDeniedException) when calling the BatchDeleteImage operation' >&2; exit 254; }
+  for arg in \"\$@\"; do
+    [[ \"\$arg\" != file://* ]] || ids=\"\${arg#file://}\"
+  done
+  echo \"ids|\$(jq -c '[.[] | .imageTag // .imageDigest]' \"\$ids\")\" >> '${WORK}/calls.log'
+  jq --arg failing \"\$DELETE_FAILS\" '{imageIds: [.[] | select((.imageTag // .imageDigest) != \$failing)],
+    failures: [.[] | select((.imageTag // .imageDigest) == \$failing) | {imageId: ., failureCode: \"ImageReferencedByManifestList\"}]}' \"\$ids\"
+  ;;
+esac"
+# docker: imagetools inspect --raw prints ${WORK}/manifests/<digest>, fails on another one
+stub docker "(IFS='|'; echo \"docker|\$*\") >> '${WORK}/calls.log'
+digest=\"\${5##*@}\"
+[[ -f '${WORK}/manifests/'\"\$digest\" ]] || { echo \"ERROR: \$5: not found\" >&2; exit 1; }
+cat '${WORK}/manifests/'\"\$digest\""
+
+# earlier <env...>: the step of the deletion of the earlier images of develop
+earlier() {
+  rm -rf "${WORK}/runner" "${WORK}/describes"
+  mkdir -p "${WORK}/runner"
+  run cleanup IMAGE_REPO=public.ecr.aws/zebrunner/x LATEST=3.1-develop-latest DESCRIBE_FAILS= DELETE_FAILS= DELETE_ERROR= "$@"
+}
+
+section "the deletion of the earlier images of the branch"
+out="$(earlier)"
+check "the step succeeds" "0" "$?"
+check "no warning" "" "$out"
+check "the images of the repository, again after the deletion of the tags" \
+  "ecr-public|describe-images|--repository-name|x|--output|json" "$(calls aws | grep describe-images | sort -u)"
+check "two lookups" "2" "$(calls aws | grep -c describe-images)"
+check "the deleted: the other tags of develop, the untagged index, the old untagged manifests that no tagged index references" \
+  '["3.1-develop-1111111","3.0-develop-latest"]
+["sha256:moved"]
+["sha256:p-moved","sha256:p-sha","sha256:p-orphan"]' "$(calls ids)"
+check "the indexes of the tagged images are read" \
+  "buildx|imagetools|inspect|--raw|public.ecr.aws/zebrunner/x@sha256:latest
+buildx|imagetools|inspect|--raw|public.ecr.aws/zebrunner/x@sha256:release
+buildx|imagetools|inspect|--raw|public.ecr.aws/zebrunner/x@sha256:mixed" "$(calls docker)"
+check "deleted=6" "deleted=6" "$(cat "${WORK}/output")"
+
+section "the deletion: nothing of develop to delete"
+cp "${WORK}/describe-2.json" "${WORK}/describe-1.json"
+earlier > /dev/null
+check "one lookup" "1" "$(calls aws | grep -c describe-images)"
+check "no tag deleted" '["sha256:moved"]
+["sha256:p-moved","sha256:p-sha","sha256:p-orphan"]' "$(calls ids)"
+
+section "the deletion: the latest tag of another version"
+earlier LATEST=3.2-develop-latest > /dev/null
+check "the latest tag of 3.1 is deleted" '["3.1-develop-latest"]' "$(calls ids | head -1)"
+
+section "the deletion: another branch"
+earlier GITHUB_REF_NAME=feature LATEST=3.2-feature-latest > /dev/null
+check "its latest tag of another version only" '["3.1-feature-latest"]' "$(calls ids | head -1)"
+
+section "the deletion fails"
+out="$(earlier DESCRIBE_FAILS=1)"
+check "no lookup: the step succeeds" "0" "$?"
+check_contains "no lookup: a warning" \
+  "::warning title=docker-publish::the earlier images of develop in x are not deleted: An error occurred (AccessDeniedException) when calling the DescribeImages operation (ecr-public:DescribeImages and ecr-public:BatchDeleteImage of the push role, README.md#the-push-to-publicecraws)" \
+  "$out"
+check "no lookup: nothing deleted" "" "$(calls ids)"
+check "no lookup: deleted=0" "deleted=0" "$(cat "${WORK}/output")"
+out="$(earlier DELETE_ERROR=1)"
+check "no deletion: the step succeeds" "0" "$?"
+check_contains "no deletion: a warning" "when calling the BatchDeleteImage operation" "$out"
+check "no deletion: nothing more after the failure" "1" "$(calls aws | grep -c batch-delete-image)"
+out="$(earlier DELETE_FAILS=sha256:p-sha)"
+check "a manifest is not deleted: the step succeeds" "0" "$?"
+check_contains "a manifest is not deleted: a warning" \
+  "::warning title=docker-publish::not deleted from x: sha256:p-sha: ImageReferencedByManifestList" "$out"
+check "a manifest is not deleted: deleted=3" "deleted=3" "$(cat "${WORK}/output")"
+rm "${WORK}/manifests/sha256:mixed"
+out="$(earlier)"
+check "an index is not read: the step succeeds" "0" "$?"
+check_contains "an index is not read: a warning" "public.ecr.aws/zebrunner/x@sha256:mixed: not found" "$out"
+check "an index is not read: no untagged image is deleted" "" "$(calls ids)"
+out="$(earlier IMAGE_REPO=registry.example.com/y)"
+check "another registry: the step succeeds" "0" "$?"
+check "another registry: no aws" "" "$(calls aws)"
+check_contains "another registry: a notice" \
+  "::notice title=docker-publish::registry.example.com/y is not in ECR Public, its earlier images are left as they are" "$out"
 
 finish
