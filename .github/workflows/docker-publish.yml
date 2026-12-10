@@ -239,7 +239,7 @@ jobs:
         if: matrix.qemu
       - name: AWS credentials of the push role
         id: aws
-        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ needs.prepare.outputs.role }}
           # the tokens of ECR Public are issued in us-east-1 only
@@ -307,7 +307,7 @@ jobs:
           persist-credentials: false
       - name: AWS credentials of the push role
         id: aws
-        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ needs.prepare.outputs.role }}
           # the tokens of ECR Public are issued in us-east-1 only
