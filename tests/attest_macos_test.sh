@@ -37,7 +37,7 @@ TREE="$(git rev-parse 'HEAD^{tree}')"
 # run <env...>: the script in ${WORK}/project with the stubs, its output and status
 run() {
   reset_calls
-  env PATH="${WORK}/bin:${PATH}" UNAME= FAIL= NO_JUNIT= TOUCH= GH= "$@" bash "$SCRIPT" 2>&1
+  env -u JUNIT_DIR PATH="${WORK}/bin:${PATH}" UNAME= FAIL= NO_JUNIT= TOUCH= GH= "$@" bash "$SCRIPT" 2>&1
 }
 
 section "the passed tests"
