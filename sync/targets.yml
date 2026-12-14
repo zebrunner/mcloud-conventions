@@ -33,6 +33,10 @@ groups:
       - shared/patch/curve_keygen.py: patch/curve_keygen.py
       - shared/patch/ui.sh: patch/ui.sh
       - shared/patch/completion.sh: patch/completion.sh
+  # the repositories with the macOS tests in CI: make attest-macos, the local attestation for the macos-gate job
+  macos:
+    files:
+      - shared/tests/attest-macos.sh: tests/attest-macos.sh
 
 repos:
   zebrunner/appium:
@@ -49,9 +53,9 @@ repos:
   zebrunner/mcloud-grid:
     groups: [all]
   zebrunner/mcloud-agent:
-    groups: [all, host]
+    groups: [all, host, macos]
   zebrunner/mcloud:
-    groups: [all, host]
+    groups: [all, host, macos]
   zebrunner/mcloud-dummy:
     groups: [all]
   zebrunner/mcloud-mdm:
