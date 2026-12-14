@@ -63,7 +63,8 @@ jobs:
             fi
             exit 0
           }
-          # state <sha> <tree>: the state of the latest status CONTEXT of an attester of the commit, when it names the tree
+          # state <sha> <tree>: the state of the latest status CONTEXT of an attester of the commit, when it names the tree;
+          # the newest 100 statuses of the commit (CI sets check runs, not statuses: a commit has a few)
           state() {
             gh api "repos/${GITHUB_REPOSITORY}/commits/$1/statuses?per_page=100" --jq "[.[] |
               select(.context == \"${CONTEXT}\" and (.creator.login | IN(${logins})))][0] |
@@ -77,6 +78,8 @@ jobs:
               echo "::warning title=macos-gate::an attester of the secret is not a GitHub login: it is skipped"
               continue
             fi
+            # each login apart: a list of logins in the secret is masked as a whole only
+            echo "::add-mask::${login}"
             logins="${logins:+${logins}, }\"${login}\""
           done
           if [[ -z "$logins" ]]; then
