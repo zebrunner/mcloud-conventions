@@ -13,8 +13,8 @@
 #   and `needs.macos-gate.outputs.attested` (`true` or `false`) leaves macos-latest out of the matrix of the tests.
 # Only a status of an attester counts (the logins of the secret, kept out of the public files and logs), of the commit
 # or, for a merge (a pull request, a release on main), of its second parent with the same tree; the status names the
-# tree, so it is the one of `make attest-macos`. No attester (a pull request of a fork or of Dependabot gets no secret)
-# or an error of the API: the macOS runner runs the tests (tests/macos_gate_test.sh).
+# tree, so it is the one of `make attest-macos`. No attester (a pull request of a fork gets no secret, Dependabot gets
+# the Dependabot secret of the same name) or an error of the API: the macOS runner runs the tests (tests/macos_gate_test.sh).
 # The tag v1 is moved to a compatible change of this workflow, an incompatible one gets v2 (README.md).
 name: macos-gate
 
@@ -83,7 +83,7 @@ jobs:
             logins="${logins:+${logins}, }\"${login}\""
           done
           if [[ -z "$logins" ]]; then
-            attest false "no attester (the secret attesters, none for a pull request of a fork or of Dependabot): the macOS runner runs the tests"
+            attest false "no attester (the secret attesters, a Dependabot secret too, none for a fork): the macOS runner runs the tests"
           fi
 
           if ! commit="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${SHA}" \
