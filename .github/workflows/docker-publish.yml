@@ -117,9 +117,10 @@ jobs:
             jq -cn --arg platform "$1" --arg name "$2" --arg runner "$runner" --argjson qemu "$qemu" \
               '{platform: $platform, name: $name, runner: $runner, qemu: $qemu}'
           }
-          # make push pushes one platform by digest with PUSH_OUTPUT
-          if ! make --no-print-directory -n push VERSION="$tag" IMAGE_REPO="$image_repo" PUSH_OUTPUT=--docker-publish 2> /dev/null \
-            | grep -q -- '--docker-publish'; then
+          # make push pushes one platform by digest with PUSH_OUTPUT; the output is read whole, not piped into grep -q
+          # (SC2337: with pipefail the early exit of grep -q can fail make)
+          push_commands="$(make --no-print-directory -n push VERSION="$tag" IMAGE_REPO="$image_repo" PUSH_OUTPUT=--docker-publish 2> /dev/null || true)"
+          if ! grep -q -- '--docker-publish' <<< "$push_commands"; then
             echo "::error file=Makefile,title=docker-publish::make push has no PUSH_OUTPUT, the build of a platform by digest (CONVENTIONS.md#makefile)"
             exit 1
           fi
