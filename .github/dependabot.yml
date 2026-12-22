@@ -1,13 +1,21 @@
 ---
 version: 2
+# groups: all the version updates of an ecosystem in one pull request a week, so fewer CI runs and merges (and fewer
+# sync pull requests in the repositories); the security updates stay one pull request each
 updates:
   # actions/* and the other actions of .github/workflows and of the composite actions of .github/actions
   - package-ecosystem: github-actions
     directories: ["/", "/.github/actions/*"]
     schedule:
       interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
   # the linters of tests/requirements-lint.txt: the shared ones reach the repositories by the sync
   - package-ecosystem: pip
     directory: /tests
     schedule:
       interval: weekly
+    groups:
+      pip:
+        patterns: ["*"]
