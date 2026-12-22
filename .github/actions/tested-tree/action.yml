@@ -1,0 +1,81 @@
+---
+# Skips the tests of a job on the code that passed them before (README.md#the-tested-trees): a merge of a pull request
+# up to date with its base, a release (develop into main, the tag) or a change of the documentation only has the code of
+# a run that passed, so its tests are not run again. The key of the code is the list of the files of the checkout but
+# the ones of `.github/tested-tree-ignore` (the documentation, CONVENTIONS.md#yaml-and-github-actions); a job that passed records it
+# as the artifact `tested-tree-<job>-<key>`, which the next runs of this repository (not of a fork) find.
+#   permissions:
+#     contents: read
+#     actions: read
+#   steps:
+#     - uses: actions/checkout@v7
+#     - id: tested
+#       uses: zebrunner/mcloud-conventions/.github/actions/tested-tree@v1
+#       with:
+#         jobs: tests
+#     - run: make test
+#       if: steps.tested.outputs.tested != 'true'
+#     - uses: zebrunner/mcloud-conventions/.github/actions/tested-tree@v1
+#       if: steps.tested.outputs.tested != 'true'
+#       with:
+#         mode: record
+#         jobs: tests
+#         key: ${{ steps.tested.outputs.key }}
+# The job itself runs and passes, so it stays a required check. A scheduled or a manual run (workflow_dispatch) tests
+# everything; an error of the API is a warning and the tests run.
+name: tested-tree
+description: Skip the tests on the code that passed them before, record the code that passed them now
+inputs:
+  mode:
+    description: "`check`: is the code tested (the output tested); `record`: the job passed on the code"
+    default: check
+  jobs:
+    description: the names of the records, one a line (check needs all of them), one name to record
+    required: true
+  key:
+    description: the key of the code for record, the output key of check (computed again when empty)
+    default: ""
+outputs:
+  tested:
+    description: "`true` when every job of jobs passed on the code before"
+    value: ${{ steps.check.outputs.tested == 'true' }}
+  key:
+    description: the key of the code of the checkout
+    value: ${{ steps.check.outputs.key }}
+runs:
+  using: composite
+  steps:
+    - name: Did the code pass before
+      id: check
+      if: inputs.mode == 'check'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REPOSITORY_ID: ${{ github.repository_id }}
+        JOBS: ${{ inputs.jobs }}
+      run: bash "${GITHUB_ACTION_PATH}/tested-tree.sh" check "$JOBS"
+    - name: The record of the job
+      id: record
+      if: inputs.mode == 'record'
+      shell: bash
+      env:
+        JOBS: ${{ inputs.jobs }}
+        KEY: ${{ inputs.key }}
+      run: bash "${GITHUB_ACTION_PATH}/tested-tree.sh" record "$JOBS" "$KEY"
+    - name: Upload the record
+      if: inputs.mode == 'record'
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ steps.record.outputs.name }}
+        path: ${{ steps.record.outputs.path }}
+        if-no-files-found: error
+        # Re-run of a job of the same run
+        overwrite: true
+    - name: The mode
+      if: inputs.mode != 'check' && inputs.mode != 'record'
+      shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+      run: |
+        echo "::error title=tested-tree::the mode is check or record: '${MODE}'"
+        exit 1

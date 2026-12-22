@@ -48,6 +48,48 @@ jobs:
           detailed_summary: true
           require_tests: true
 
+  # the tested-tree action of the jobs of the tests, in its version of this commit, on the API of GitHub: a job of this
+  # run is not tested, then it is recorded and found
+  tested-tree:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    env:
+      JOB: tested-tree ${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: The check of a new job
+        id: before
+        uses: ./.github/actions/tested-tree
+        with:
+          jobs: ${{ env.JOB }}
+      - name: A new job is not tested
+        env:
+          TESTED: ${{ steps.before.outputs.tested }}
+          KEY: ${{ steps.before.outputs.key }}
+        run: |
+          [[ "$TESTED" == false ]] || { echo "::error::a new job is tested: '${TESTED}'"; exit 1; }
+          [[ "$KEY" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::the key is not a git hash: '${KEY}'"; exit 1; }
+          [[ "$KEY" == "$(bash .github/actions/tested-tree/tested-tree.sh key)" ]]
+      - name: The record of the job
+        uses: ./.github/actions/tested-tree
+        with:
+          mode: record
+          jobs: ${{ env.JOB }}
+          key: ${{ steps.before.outputs.key }}
+      - name: The check of the recorded job
+        id: after
+        uses: ./.github/actions/tested-tree
+        with:
+          jobs: ${{ env.JOB }}
+      - name: The recorded job is tested (a run of a fork, a scheduled or a manual one is not)
+        env:
+          TESTED: ${{ steps.after.outputs.tested }}
+          EXPECTED: ${{ github.event_name != 'workflow_dispatch' && !github.event.pull_request.head.repo.fork }}
+        run: '[[ "$TESTED" == "$EXPECTED" ]] || { echo "::error::tested: ''${TESTED}'', expected ''${EXPECTED}''"; exit 1; }'
+
   # the ecr-public-login action of the docker jobs, in its version of this commit
   ecr-public-login:
     runs-on: ubuntu-latest
