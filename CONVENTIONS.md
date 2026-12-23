@@ -49,7 +49,7 @@ This file is the same in all of them: a change of a convention is made in every 
 | `VERSION` | the release in work, see [Versions](#versions) |
 | `.github/workflows/ci.yml` | CI, runs the same checks as `make check` |
 | `.github/gallery/` | the page of the image in the ECR Public Gallery: `description.txt`, `about.md`, `usage.md` (README.md#the-gallery of mcloud-conventions) |
-| `.github/dependabot.yml` | weekly updates of the actions, the base image, the packages and the linters of the project, one pull request per ecosystem (see [YAML and GitHub Actions](#yaml-and-github-actions)) |
+| `.github/dependabot.yml` | weekly updates of the actions, the base image, the packages of the project and its own linters, one pull request per ecosystem; the shared linters are ignored, they are updated in mcloud-conventions (see [YAML and GitHub Actions](#yaml-and-github-actions)) |
 | `.github/tested-tree-ignore` | the documentation whose change alone does not run the tests again (see [YAML and GitHub Actions](#yaml-and-github-actions)) |
 | `.editorconfig` | the formatting of every file type, also the style of shfmt |
 | `.gitignore`, `.dockerignore` | what git and the docker build context skip |
@@ -391,7 +391,7 @@ The rules above are the same for every repository; these ones come from the kind
 ### Java
 
 - Java: 4 spaces, the rules of `config/checkstyle/checkstyle.xml` and SpotBugs (`config/spotbugs/exclude.xml`) in `make lint`; `pom.xml` keeps its tabs (`tab_files` of `tests/lint.sh`).
-- `make test` is `mvn verify`: the unit and integration tests with the JaCoCo coverage; Maven runs in docker (`tests/mvn.sh`) when the machine has no JDK.
+- `make test` is `mvn verify`: the unit and integration tests with the JaCoCo coverage. Maven is the command of `MVN` of the `Makefile`: by default `tests/mvn.sh`, which runs Maven in docker (the pinned Maven image, no JDK and no Maven needed on the machine); `MVN=mvn` takes the Maven of the machine.
 - The entrypoint logs JSON lines with the fields of the `JsonLogFormatter` of the hub, so the logs of the container stay one format: it does not use `util/logger.sh`.
 
 ### Go
