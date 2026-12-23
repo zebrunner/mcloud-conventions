@@ -21,8 +21,10 @@
 #         mode: record
 #         jobs: tests
 #         key: ${{ steps.tested.outputs.key }}
-# The job itself runs and passes, so it stays a required check. A scheduled or a manual run (workflow_dispatch) tests
-# everything; an error of the API is a warning and the tests run.
+# `whole-tree: true` keys every file (the lint job checks the documentation too), a `salt` adds to the key what the job
+# depends on outside of the files (the version of its workflow, the image of the runner). The job itself runs and
+# passes, so it stays a required check. A scheduled or a manual run (workflow_dispatch) tests everything; an error of
+# the API is a warning and the tests run.
 name: tested-tree
 description: Skip the tests on the code that passed them before, record the code that passed them now
 inputs:
@@ -34,6 +36,12 @@ inputs:
     required: true
   key:
     description: the key of the code for record, the output key of check (computed again when empty)
+    default: ""
+  whole-tree:
+    description: "`true`: every file is a part of the key, .github/tested-tree-ignore is not read"
+    default: "false"
+  salt:
+    description: what the job depends on outside of the files, a part of the key (another salt, another key)
     default: ""
 outputs:
   tested:
@@ -53,6 +61,8 @@ runs:
         GH_TOKEN: ${{ github.token }}
         REPOSITORY_ID: ${{ github.repository_id }}
         JOBS: ${{ inputs.jobs }}
+        WHOLE_TREE: ${{ inputs.whole-tree }}
+        SALT: ${{ inputs.salt }}
       run: bash "${GITHUB_ACTION_PATH}/tested-tree.sh" check "$JOBS"
     - name: The record of the job
       id: record
@@ -61,6 +71,8 @@ runs:
       env:
         JOBS: ${{ inputs.jobs }}
         KEY: ${{ inputs.key }}
+        WHOLE_TREE: ${{ inputs.whole-tree }}
+        SALT: ${{ inputs.salt }}
       run: bash "${GITHUB_ACTION_PATH}/tested-tree.sh" record "$JOBS" "$KEY"
     - name: Upload the record
       if: inputs.mode == 'record'
