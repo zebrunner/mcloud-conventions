@@ -1,7 +1,8 @@
 #!/bin/bash
 # Tests of the script of the tested-tree action (.github/actions/tested-tree/tested-tree.sh) with a gh stub on the files
-# of ${WORK}/api: the key of the code (the documentation of .github/tested-tree-ignore left out), the records of the
-# runs of this repository only, a scheduled or manual run and an error of the API test everything, the record file.
+# of ${WORK}/api: the key of the code (the documentation of .github/tested-tree-ignore left out, or the whole tree; the
+# salt), the records of the runs of this repository only, a scheduled or manual run and an error of the API test
+# everything, the record file.
 source "$(dirname "$0")/lib.sh"
 cd "$REPO" || exit 1
 
@@ -64,7 +65,30 @@ git -C "$CODE" add --all
 check "a change of the ignore file: another key" "1" "$([[ "$(key)" != "$docs" ]] && echo 1)"
 KEY="$(key)"
 
+section "the whole tree and the salt"
+check "WHOLE_TREE=false: the default key" "$KEY" "$(cd "$CODE" && WHOLE_TREE=false bash "$SCRIPT" key)"
+whole="$(cd "$CODE" && WHOLE_TREE=true bash "$SCRIPT" key)"
+check "WHOLE_TREE=true: another key" "1" "$([[ "$whole" =~ ^[0-9a-f]{40}$ && "$whole" != "$KEY" ]] && echo 1)"
+echo '# Title, changed for the whole tree' > "${CODE}/README.md"
+git -C "$CODE" add README.md
+check "WHOLE_TREE=true: a change of the ignored documentation is another key" "1" \
+  "$([[ "$(cd "$CODE" && WHOLE_TREE=true bash "$SCRIPT" key)" != "$whole" ]] && echo 1)"
+check "WHOLE_TREE=true: the ignored documentation stays out of the default key" "$KEY" "$(key)"
+check "an empty salt: the default key" "$KEY" "$(cd "$CODE" && SALT="" bash "$SCRIPT" key)"
+salted="$(cd "$CODE" && SALT="lint.yml 1" bash "$SCRIPT" key)"
+check "a salt: another key" "1" "$([[ "$salted" =~ ^[0-9a-f]{40}$ && "$salted" != "$KEY" ]] && echo 1)"
+check "the same salt: the same key" "$salted" "$(cd "$CODE" && SALT="lint.yml 1" bash "$SCRIPT" key)"
+check "another salt: another key" "1" \
+  "$([[ "$(cd "$CODE" && SALT="lint.yml 2" bash "$SCRIPT" key)" != "$salted" ]] && echo 1)"
+: > "${WORK}/output"
+(cd "$CODE" && GITHUB_OUTPUT="${WORK}/output" RUNNER_TEMP="$WORK" WHOLE_TREE=true SALT="lint.yml 1" \
+  bash "$SCRIPT" record lint > /dev/null 2>&1)
+check "a record without a key: the key of the whole tree and the salt" \
+  "name=tested-tree-lint-$(cd "$CODE" && WHOLE_TREE=true SALT="lint.yml 1" bash "$SCRIPT" key)" \
+  "$(grep '^name=' "${WORK}/output")"
+
 section "the names"
+: > "${WORK}/output"
 out="$(cd "$CODE" && GITHUB_OUTPUT="${WORK}/output" RUNNER_TEMP="$WORK" bash "$SCRIPT" record "tests (ubuntu-latest)" k1 2>&1)"
 check "a record: the step succeeds" "0" "$?"
 check "the job in the name: lower case letters, digits and dashes" \

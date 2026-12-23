@@ -2,6 +2,7 @@
 # The script of the tested-tree action (action.yml, README.md#the-tested-trees): the key of the code of the checkout,
 # the lookup of the records of the jobs that passed on it before, and the record of a job that passed now.
 #   tested-tree.sh key                   the key: the files of the checkout but the ones of .github/tested-tree-ignore
+#                                        (every file with WHOLE_TREE=true), with SALT when it is set
 #   tested-tree.sh check <jobs>          tested=true when every job (one a line) passed on the key before, key=<key>
 #   tested-tree.sh record <job> [<key>]  the file of the record in RUNNER_TEMP, name=<artifact> path=<file>
 # The outputs go to GITHUB_OUTPUT. A record is the artifact tested-tree-<job>-<key> of a run of this repository (not of
@@ -12,18 +13,25 @@ set -o pipefail
 IGNORE=".github/tested-tree-ignore"
 
 # key: the git hash of the list of the files of the index (mode, blob, path) but the ignored ones (the pathspecs of
-# IGNORE, one glob a line, # comments): the same code is the same key on any branch, OS and checkout depth
+# IGNORE, one glob a line, # comments; none with WHOLE_TREE=true): the same code is the same key on any branch, OS and
+# checkout depth. A SALT (what the job depends on outside of the files, e.g. the version of its workflow) is hashed
+# with it: another salt, another key
 key() {
-  local top line specs=(':(top)')
+  local top line files specs=(':(top)')
   top="$(git rev-parse --show-toplevel)" || return 1
-  if [[ -f "${top}/${IGNORE}" ]]; then
+  if [[ "${WHOLE_TREE:-false}" != true && -f "${top}/${IGNORE}" ]]; then
     while IFS= read -r line || [[ -n "$line" ]]; do
       line="${line%%#*}"
       line="${line//[[:space:]]/}"
       [[ -z "$line" ]] || specs+=(":(top,exclude,glob)${line}")
     done < "${top}/${IGNORE}"
   fi
-  git -C "$top" ls-files --stage -z -- "${specs[@]}" | git hash-object --stdin
+  files="$(git -C "$top" ls-files --stage -z -- "${specs[@]}" | git hash-object --stdin)" || return 1
+  if [[ -z "${SALT:-}" ]]; then
+    echo "$files"
+  else
+    printf '%s\nsalt: %s\n' "$files" "$SALT" | git hash-object --stdin
+  fi
 }
 
 # name <job> <key>: the artifact of the record, the job in lower case letters, digits and dashes
