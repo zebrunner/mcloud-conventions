@@ -107,6 +107,32 @@ jobs:
           EXPECTED: ${{ github.event_name != 'workflow_dispatch' && !github.event.pull_request.head.repo.fork }}
         run: '[[ "$TESTED" == "$EXPECTED" ]] || { echo "::error::tested: ''${TESTED}'', expected ''${EXPECTED}''"; exit 1; }'
 
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: probe
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts?per_page=1" --jq '.total_count' || echo FAILED-artifacts
+          gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/statuses" --jq 'length' || echo FAILED-statuses
+          gh api "repos/${GITHUB_REPOSITORY}/pulls?per_page=1" --jq 'length' || echo FAILED-pulls
+
+  probe-none:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: probe
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts?per_page=1" --jq '.total_count' || echo FAILED-artifacts
+          gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/statuses" --jq 'length' || echo FAILED-statuses
+
   # the ecr-public-login action of the docker jobs, in its version of this commit
   ecr-public-login:
     runs-on: ubuntu-latest
