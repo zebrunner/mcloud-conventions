@@ -21,6 +21,11 @@
 # releases and the other tags are never deleted.
 # With the latest tag the page of the repository in the ECR Public Gallery is set from .github/gallery/ of the commit
 # (description.txt, about.md, usage.md) and the platforms of PLATFORMS; a repository without it keeps its page.
+# The image of a branch is not built again when its inputs did not change (README.md#the-skipped-builds): the key of the
+# tracked files of the build context (.dockerignore, .github/scripts/docker_context.py), the commands of make push and
+# this workflow is an annotation of the latest tag; when the latest tag has the key of the commit, the build, the merge
+# and the deletion are skipped and the latest tag stays the image of the commit that changed the inputs last (its
+# version label). A manual or a scheduled run, a re-run and a release always build.
 # A tag of git is a release (CONVENTIONS.md#versions): the tag is VERSION and its commit is on main, the image is
 # <version>, no latest tag is moved and nothing is deleted; an image of the release that is published already is never
 # overwritten. The login uses the push role of the repository, github-actions-ecr-push-<the name of the GitHub
@@ -51,8 +56,13 @@ on:
         description: the pushed image, <image-repo>:<version> of a release, <image-repo>:<version>-<branch>-latest of a branch
         value: ${{ jobs.publish.outputs.image }}
       latest:
-        description: "`true` when <version>-<branch>-latest was moved to the image (never for a release)"
+        description: >-
+          `true` when <version>-<branch>-latest is the image of the commit: moved to it, or the image of the same inputs
+          (the build skipped); never for a release
         value: ${{ jobs.publish.outputs.latest }}
+      skipped:
+        description: "`true` when the build is skipped: <version>-<branch>-latest is the image of the same inputs"
+        value: ${{ jobs.prepare.outputs.same == 'true' }}
 
 permissions:
   contents: read
@@ -63,6 +73,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       image-repo: ${{ steps.tags.outputs.image-repo }}
+      version: ${{ steps.tags.outputs.version }}
       tag: ${{ steps.tags.outputs.tag }}
       latest: ${{ steps.tags.outputs.latest }}
       image: ${{ steps.tags.outputs.image }}
@@ -70,6 +81,9 @@ jobs:
       matrix: ${{ steps.tags.outputs.matrix }}
       catalog: ${{ steps.catalog.outputs.catalog }}
       role: ${{ steps.role.outputs.role }}
+      inputs: ${{ steps.inputs.outputs.inputs }}
+      same: ${{ steps.inputs.outputs.same }}
+      revision: ${{ steps.inputs.outputs.revision }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -127,6 +141,7 @@ jobs:
           matrix="$(for platform in ${platforms//,/ }; do entry "$platform" "${platform//\//-}"; done | jq -cs .)"
           {
             echo "image-repo=${image_repo}"
+            echo "version=${version}"
             echo "tag=${tag}"
             echo "latest=${latest}"
             echo "image=${image_repo}:${latest:-$tag}"
@@ -220,10 +235,84 @@ jobs:
             exit 1
           fi
           echo "role=${role}" >> "$GITHUB_OUTPUT"
+      # the script of the build context and this docker-publish.yml of the commit of this workflow (the tag v1 of the
+      # caller), not a part of the checkout: git ls-files leaves them out
+      - name: The inputs script of this workflow
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .docker-publish
+          sparse-checkout: |
+            .github/workflows/docker-publish.yml
+            .github/scripts/docker_context.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: The inputs of the image
+        id: inputs
+        # a release is always built
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        env:
+          IMAGE_REPO: ${{ steps.tags.outputs.image-repo }}
+          VERSION: ${{ steps.tags.outputs.version }}
+          LATEST: ${{ steps.tags.outputs.latest }}
+          PLATFORMS: ${{ steps.tags.outputs.platforms }}
+        run: |
+          # the key of what goes into the image (README.md#the-skipped-builds): the tracked files of the build context
+          # (mode, blob, path), this workflow and its script, the commands of make push of all the platforms with the
+          # version label of no commit; the latest tag of the same key is the image of the commit, the build is skipped
+          echo "### The inputs of the image" >> "$GITHUB_STEP_SUMMARY"
+          # build <reason>: the image is built
+          build() {
+            echo "$1: the image is built"
+            echo "- $1: the image is built" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          }
+          dir=.docker-publish
+          list="${RUNNER_TEMP}/docker-context"
+          if ! python3 "${dir}/.github/scripts/docker_context.py" > "$list" || ! context="$(git hash-object "$list")" \
+            || ! workflow="$(git hash-object "${dir}/.github/workflows/docker-publish.yml" "${dir}/.github/scripts/docker_context.py")" \
+            || ! push="$(make --no-print-directory -n push VERSION="${VERSION}-${GITHUB_REF_NAME}-commit" \
+              IMAGE_REPO="$IMAGE_REPO" PLATFORMS="$PLATFORMS" PUSH_OUTPUT=--push-output PUSH_CACHE=--push-cache)"; then
+            echo "::warning title=docker-publish::the inputs of the image are not known"
+            build "the inputs are not known"
+          fi
+          inputs="$(printf 'context %s\nworkflow %s\npush\n%s\n' "$context" "${workflow//$'\n'/ }" "$push" | git hash-object --stdin)"
+          echo "inputs=${inputs}" >> "$GITHUB_OUTPUT"
+          echo "- the key \`${inputs}\` ($(tr -cd '\0' < "$list" | wc -c | tr -d ' ') files of the build context)" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch || "$GITHUB_EVENT_NAME" == schedule ]]; then
+            build "a ${GITHUB_EVENT_NAME} run"
+          fi
+          if ((${GITHUB_RUN_ATTEMPT:-1} > 1)); then
+            build "a re-run (attempt ${GITHUB_RUN_ATTEMPT})"
+          fi
+          image="${IMAGE_REPO}:${LATEST}"
+          if ! raw="$(docker buildx imagetools inspect --raw "$image" 2>&1)"; then
+            [[ "$raw" == *"not found"* ]] || build "${image} is not read (${raw})"
+            build "no ${image} yet"
+          fi
+          published="$(jq -r '.annotations["com.zebrunner.mcloud.inputs"] // empty' <<< "$raw" 2> /dev/null || true)"
+          revision="$(jq -r '.annotations["org.opencontainers.image.revision"] // empty' <<< "$raw" 2> /dev/null || true)"
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || revision=""
+          of="${revision:+ of ${revision::7}}"
+          if [[ -z "$published" ]]; then
+            build "${image}${of} has no key"
+          elif [[ "$published" != "$inputs" ]]; then
+            build "the inputs changed since ${image}${of}"
+          fi
+          {
+            echo "same=true"
+            echo "revision=${revision}"
+          } >> "$GITHUB_OUTPUT"
+          echo "::notice title=docker-publish::${image} is the image${of} with the same inputs: the build is skipped"
+          echo "- ${image} is the image${of} with the same inputs: the build is skipped" >> "$GITHUB_STEP_SUMMARY"
 
   build:
     name: build ${{ matrix.platform }}
     needs: prepare
+    # the latest tag is the image of the same inputs already (README.md#the-skipped-builds)
+    if: needs.prepare.outputs.same != 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     permissions:
@@ -289,6 +378,10 @@ jobs:
 
   publish:
     needs: [prepare, build]
+    # the build passed, or it is skipped: the latest tag is the image of the same inputs
+    if: >-
+      ${{ !cancelled() && needs.prepare.result == 'success' && (needs.build.result == 'success'
+      || (needs.build.result == 'skipped' && needs.prepare.outputs.same == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # one merge and move of the latest tag of a branch at a time: a newer commit waits for the running one, a waiting
@@ -301,7 +394,7 @@ jobs:
       id-token: write
     outputs:
       image: ${{ needs.prepare.outputs.image }}
-      latest: ${{ steps.merge.outputs.moved }}
+      latest: ${{ steps.merge.outputs.moved || steps.same.outputs.current }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -326,6 +419,7 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
           AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
       - uses: actions/download-artifact@v8
+        if: needs.prepare.outputs.same != 'true'
         with:
           pattern: docker-publish-digest-*
           path: ${{ runner.temp }}/digests
@@ -346,11 +440,13 @@ jobs:
           fi
       - name: Merge the platforms into the image
         id: merge
+        if: needs.prepare.outputs.same != 'true'
         env:
           IMAGE_REPO: ${{ needs.prepare.outputs.image-repo }}
           IMAGE: ${{ needs.prepare.outputs.image }}
           LATEST: ${{ needs.prepare.outputs.latest }}
           PLATFORMS: ${{ needs.prepare.outputs.platforms }}
+          INPUTS: ${{ needs.prepare.outputs.inputs }}
         run: |
           sources=()
           for platform in ${PLATFORMS//,/ }; do
@@ -370,9 +466,16 @@ jobs:
               exit 0
             fi
           fi
-          # one platform is tagged as it is, as make push pushes it; more of them get an index
+          # the image of a branch is an index with the key of its inputs and its commit for the next runs
+          # (README.md#the-skipped-builds), one platform too; else one platform is tagged as it is, as make push pushes
+          # it, more of them get an index
           options=(--tag "$IMAGE")
-          ((${#sources[@]} > 1)) || options+=(--prefer-index=false)
+          if [[ -n "$LATEST" && -n "$INPUTS" ]]; then
+            options+=(--annotation "index:com.zebrunner.mcloud.inputs=${INPUTS}"
+              --annotation "index:org.opencontainers.image.revision=${GITHUB_SHA}")
+          elif ((${#sources[@]} == 1)); then
+            options+=(--prefer-index=false)
+          fi
           # ECR Public serves a manifest just pushed seconds later ("not found"): 6 attempts within 150 s
           attempt=1
           until docker buildx imagetools create "${options[@]}" "${sources[@]}"; do
@@ -385,9 +488,36 @@ jobs:
             attempt=$((attempt + 1))
           done
           [[ -z "$LATEST" ]] || echo "moved=true" >> "$GITHUB_OUTPUT"
+      - name: The image of the same inputs
+        id: same
+        if: needs.prepare.outputs.same == 'true'
+        env:
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          INPUTS: ${{ needs.prepare.outputs.inputs }}
+        run: |
+          # the latest tag is the image of the inputs of the commit already: nothing is built, merged or deleted. The
+          # publish jobs of a branch run one at a time: the latest tag moved to other inputs after the check of the
+          # build (a slower run of an older commit) fails the job, a re-run builds the image
+          head="$(git ls-remote --heads origin "$GITHUB_REF" | cut -f 1)"
+          if [[ "$head" != "$GITHUB_SHA" ]]; then
+            echo "::notice title=docker-publish::${GITHUB_REF_NAME} is at ${head} now, ${IMAGE} is left to its run"
+            echo "current=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! raw="$(docker buildx imagetools inspect --raw "$IMAGE" 2>&1)"; then
+            echo "::warning title=docker-publish::${IMAGE} is not checked again, it had the same inputs before: ${raw}"
+            echo "current=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          published="$(jq -r '.annotations["com.zebrunner.mcloud.inputs"] // empty' <<< "$raw" 2> /dev/null || true)"
+          if [[ "$published" != "$INPUTS" ]]; then
+            echo "::error title=docker-publish::${IMAGE} moved to other inputs after the check of this run: re-run all the jobs, a re-run builds the image"
+            exit 1
+          fi
+          echo "current=true" >> "$GITHUB_OUTPUT"
       - name: The page of the gallery
         id: gallery
-        if: steps.merge.outputs.moved == 'true' && needs.prepare.outputs.catalog != ''
+        if: (steps.merge.outputs.moved == 'true' || steps.same.outputs.current == 'true') && needs.prepare.outputs.catalog != ''
         env:
           IMAGE_REPO: ${{ needs.prepare.outputs.image-repo }}
           CATALOG: ${{ needs.prepare.outputs.catalog }}
@@ -513,8 +643,11 @@ jobs:
         env:
           IMAGE: ${{ needs.prepare.outputs.image }}
           TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          REVISION: ${{ needs.prepare.outputs.revision }}
           PLATFORMS: ${{ needs.prepare.outputs.platforms }}
           MOVED: ${{ steps.merge.outputs.moved }}
+          CURRENT: ${{ steps.same.outputs.current }}
           GALLERY: ${{ steps.gallery.outputs.updated }}
           DELETED: ${{ steps.cleanup.outputs.deleted }}
         run: |
@@ -526,6 +659,9 @@ jobs:
               echo "### The image of ${GITHUB_REF_NAME}"
               if [[ "$MOVED" == true ]]; then
                 echo "- \`${IMAGE}\` (${PLATFORMS//,/, }), the version label \`${TAG}\`"
+              elif [[ "$CURRENT" == true ]]; then
+                label="${REVISION:+, the version label \`${VERSION}-${GITHUB_REF_NAME}-${REVISION::7}\`}"
+                echo "- \`${IMAGE}\` is the image of the same inputs${label}: the build is skipped"
               else
                 echo "- not published: ${GITHUB_REF_NAME} is at a newer commit"
               fi

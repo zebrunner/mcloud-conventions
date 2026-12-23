@@ -1,10 +1,11 @@
 #!/bin/bash
 # Tests of the scripts of .github/workflows/docker-publish.yml, run with make, git, gh, docker, aws and sleep stubs: the
 # tags and the platforms of the image from VERSION and the Makefile (a release of a tag of git), the catalog of the
-# gallery from .github/gallery/, the commit of a release on main, the push role of the repository, the push of a
-# platform by digest (make push), a release that is published already, the merge of the platforms (retried while ECR
-# Public does not serve them yet, the latest tag of a branch is left to a newer commit), the page of the gallery, the
-# deletion of the earlier images of the branch.
+# gallery from .github/gallery/, the commit of a release on main, the push role of the repository, the build context of
+# .dockerignore (.github/scripts/docker_context.py) and the key of the inputs of the image (the build skipped on the same
+# key), the push of a platform by digest (make push), a release that is published already, the merge of the platforms
+# (retried while ECR Public does not serve them yet, the latest tag of a branch is left to a newer commit, the key of a
+# branch), the latest tag of the same inputs, the page of the gallery, the deletion of the earlier images of the branch.
 source "$(dirname "$0")/lib.sh"
 cd "$REPO" || exit 1
 
@@ -23,9 +24,11 @@ for job, name, script in [
     ("prepare", "The catalog of the gallery", "catalog"),
     ("prepare", "The commit of the release is on main", "main"),
     ("prepare", "The push role", "role"),
+    ("prepare", "The inputs of the image", "inputs"),
     ("build", "Build and push the image (make push)", "push"),
     ("publish", "The image of the release is new", "new"),
     ("publish", "Merge the platforms into the image", "merge"),
+    ("publish", "The image of the same inputs", "same"),
     ("publish", "The page of the gallery", "gallery"),
     ("publish", "Delete the earlier images of the branch", "cleanup"),
 ]:
@@ -35,19 +38,21 @@ EOF_PY
 
 mkdir -p "${WORK}/bin"
 record_stub sleep
-# git ls-remote: the head of the branch is $HEAD_SHA
-# shellcheck disable=SC2016
-stub git 'printf "%s\trefs/heads/develop\n" "$HEAD_SHA"'
+# git ls-remote: the head of the branch is $HEAD_SHA; the other commands are the ones of git
+real_git="$(command -v git)"
+stub git "if [[ \"\$1\" == ls-remote ]]; then printf '%s\trefs/heads/develop\n' \"\$HEAD_SHA\"; else exec '${real_git}' \"\$@\"; fi"
 # gh api: the status $STATUS of the compare, fails without it
 stub gh "(IFS='|'; echo \"gh|\$*\") >> '${WORK}/calls.log'
 [[ -n \"\$STATUS\" ]] || { echo 'HTTP 404: Not Found' >&2; exit 1; }
 echo \"\$STATUS\""
-# docker: imagetools inspect finds the image with INSPECT=found, does not with INSPECT=missing, fails otherwise;
+# docker: imagetools inspect finds the image with INSPECT=found, prints $RAW with INSPECT=raw, does not find it with
+# INSPECT=missing, fails otherwise;
 # imagetools create fails the first $FAILURES times (the count in ${WORK}/copies)
 stub docker "(IFS='|'; echo \"docker|\$*\") >> '${WORK}/calls.log'
 if [[ \"\$2|\$3\" == imagetools\|inspect ]]; then
   case \"\$INSPECT\" in
   found) echo \"Name: \$4\" ;;
+  raw) printf '%s\\n' \"\$RAW\" ;;
   missing) echo \"ERROR: \$4: not found\" >&2; exit 1 ;;
   *) echo 'ERROR: unexpected status from HEAD request: 429 Too Many Requests' >&2; exit 1 ;;
   esac
@@ -68,8 +73,10 @@ run() {
   reset_calls
   rm -f "${WORK}/copies"
   : > "${WORK}/output"
+  : > "${WORK}/summary"
   env PATH="${WORK}/bin:${PATH}" FAILURES=0 HEAD_SHA=abc1234def GITHUB_SHA=abc1234def GITHUB_REF=refs/heads/develop \
-    GITHUB_REF_NAME=develop GITHUB_REPOSITORY=zebrunner/x STATUS= INSPECT= GITHUB_OUTPUT="${WORK}/output" RUNNER_TEMP="${WORK}/runner" \
+    GITHUB_REF_NAME=develop GITHUB_REPOSITORY=zebrunner/x STATUS= INSPECT= RAW= GITHUB_OUTPUT="${WORK}/output" RUNNER_TEMP="${WORK}/runner" \
+    GITHUB_STEP_SUMMARY="${WORK}/summary" GITHUB_EVENT_NAME=push GITHUB_RUN_ATTEMPT=1 \
     "$@" bash -e "${WORK}/${script}.sh" 2>&1
 }
 
@@ -216,6 +223,155 @@ check "the step fails" "1" "$?"
 check_contains "the error" "::error file=Makefile,title=docker-publish::make push has no PUSH_OUTPUT" "$out"
 check "no outputs" "" "$(cat "${WORK}/output")"
 
+# repository <dir>: a git repository of the files of the arguments after the directory (<path>=<content>), all added
+repository() {
+  local dir="$1" file
+  shift
+  rm -rf "$dir"
+  mkdir -p "$dir"
+  for file in "$@"; do
+    mkdir -p "$(dirname "${dir}/${file%%=*}")"
+    printf '%s\n' "${file#*=}" > "${dir}/${file%%=*}"
+  done
+  git -C "$dir" init -q && git -C "$dir" add -A
+}
+
+# listed: the files of the build context of ${WORK}/context, one line, sorted
+listed() {
+  (cd "${WORK}/context" && git add -A && python3 "${REPO}/.github/scripts/docker_context.py" | tr '\0' '\n' | cut -f 2 | sort | tr '\n' ' ')
+}
+
+# context <.dockerignore>: the files of the build context of ${WORK}/context with the ignore file
+context() {
+  repository "${WORK}/context" Dockerfile=FROM a.md=a docs/b.md=b docs/c.txt=c src/d.go=d src/x/e.go=e \
+    src/x/f.md=f tests/g.sh=g .github/h.yml=h "README.md=r" ".dockerignore=$1"
+  listed
+}
+
+section "the build context of .dockerignore"
+check "no patterns: every tracked file" \
+  ".dockerignore .github/h.yml Dockerfile README.md a.md docs/b.md docs/c.txt src/d.go src/x/e.go src/x/f.md tests/g.sh " \
+  "$(context "")"
+check "a directory takes its files, *.md the top level only" \
+  ".dockerignore Dockerfile docs/b.md docs/c.txt src/d.go src/x/e.go src/x/f.md " "$(context $'.github\ntests\n*.md')"
+check "**/*.md at every level" ".dockerignore .github/h.yml Dockerfile docs/c.txt src/d.go src/x/e.go tests/g.sh " \
+  "$(context '**/*.md')"
+check "an exception takes a file of an excluded directory back" ".dockerignore Dockerfile src/x/e.go " \
+  "$(context $'*\n!src/x/e.go\n!.dockerignore')"
+check "the last pattern wins" ".dockerignore Dockerfile src/d.go " \
+  "$(context $'*\n!src\nsrc/x\n!.dockerignore')"
+check "the comments, / and ./ of the patterns, the spaces around them" \
+  ".dockerignore .github/h.yml Dockerfile README.md a.md docs/c.txt src/d.go src/x/e.go src/x/f.md " \
+  "$(context $'# docs\n/docs/b.md\n  ./tests  ')"
+check "the Dockerfile even when it is excluded, ? and [...]" "Dockerfile src/d.go src/x/e.go " "$(context $'*\n!src\nsrc/?/[a-f].md')"
+check "** in the middle and at the end" ".dockerignore .github/h.yml Dockerfile README.md a.md docs/b.md docs/c.txt tests/g.sh " \
+  "$(context $'src/**/*.go\nsrc/x/**')"
+printf '%s\n' tests > "${WORK}/context/Dockerfile.dockerignore"
+check "Dockerfile.dockerignore before .dockerignore" \
+  ".dockerignore .github/h.yml Dockerfile Dockerfile.dockerignore README.md a.md docs/b.md docs/c.txt src/d.go src/x/e.go src/x/f.md " \
+  "$(listed)"
+out="$(context '!' 2>&1)"
+check_contains "an exception without a pattern is refused" 'illegal exclusion pattern: "!"' "$out"
+out="$(context 'src/[a' 2>&1)"
+check_contains "an unterminated bracket is refused" "docker_context.py: src/[a" "$out"
+
+# inputs <env...>: the step of the inputs of the image in ${WORK}/project: a git repository of the image, its Makefile
+# of project and the script and the workflow of mcloud-conventions in .docker-publish
+inputs() {
+  mkdir -p "${WORK}/runner"
+  (cd "${WORK}/project" && run inputs IMAGE_REPO=public.ecr.aws/zebrunner/x VERSION=3.1 LATEST=3.1-develop-latest \
+    PLATFORMS=linux/amd64,linux/arm64 "$@")
+}
+
+# published <key> [<revision>]: the index of the latest tag with the annotations of a key and of a commit
+published() {
+  jq -cn --arg key "$1" --arg revision "${2:-}" \
+    '{mediaType: "application/vnd.oci.image.index.v1+json", annotations: {"com.zebrunner.mcloud.inputs": $key,
+      "org.opencontainers.image.revision": $revision}}'
+}
+
+section "the inputs of the image of a branch"
+project linux/amd64,linux/arm64
+mkdir -p "${WORK}/project/util" "${WORK}/project/tests"
+echo FROM > "${WORK}/project/Dockerfile"
+echo run > "${WORK}/project/util/run.sh"
+echo test > "${WORK}/project/tests/t.sh"
+echo readme > "${WORK}/project/README.md"
+printf '%s\n' tests '*.md' > "${WORK}/project/.dockerignore"
+git -C "${WORK}/project" init -q && git -C "${WORK}/project" add -A
+# the checkout of mcloud-conventions is not tracked
+echo .docker-publish >> "${WORK}/project/.git/info/exclude"
+mkdir -p "${WORK}/project/.docker-publish/.github/workflows" "${WORK}/project/.docker-publish/.github/scripts"
+cp .github/workflows/docker-publish.yml "${WORK}/project/.docker-publish/.github/workflows/"
+cp .github/scripts/docker_context.py "${WORK}/project/.docker-publish/.github/scripts/"
+out="$(inputs INSPECT=missing)"
+check "no image yet: the step succeeds" "0" "$?"
+key="$(output inputs)"
+check "the key of the inputs" "1" "$([[ "$key" =~ ^[0-9a-f]{40}$ ]] && echo 1)"
+check "no image yet: built" "" "$(output same)"
+check_contains "no image yet: the reason" "no public.ecr.aws/zebrunner/x:3.1-develop-latest yet: the image is built" "$out"
+check "the latest tag is read" "buildx|imagetools|inspect|--raw|public.ecr.aws/zebrunner/x:3.1-develop-latest" "$(calls docker)"
+check_contains "the files of the context in the summary" "(5 files of the build context)" "$(cat "${WORK}/summary")"
+revision="$(printf 'e%.0s' {1..40})"
+out="$(inputs INSPECT=raw RAW="$(published "$key" "$revision")")"
+check "the same key: the step succeeds" "0" "$?"
+check "the same key: the build is skipped" "true" "$(output same)"
+check "the same key: the commit of the image" "$revision" "$(output revision)"
+check_contains "the same key: a notice" \
+  "::notice title=docker-publish::public.ecr.aws/zebrunner/x:3.1-develop-latest is the image of eeeeeee with the same inputs: the build is skipped" "$out"
+check_contains "the same key: the summary" "the build is skipped" "$(cat "${WORK}/summary")"
+inputs INSPECT=raw RAW="$(published "$key" 'not a commit')" > /dev/null
+check "the same key, a revision that is not a commit: skipped without it" "true|" "$(output same)|$(output revision)"
+echo changed > "${WORK}/project/README.md"
+echo changed > "${WORK}/project/tests/t.sh"
+git -C "${WORK}/project" add -A
+inputs INSPECT=missing > /dev/null
+check "a change of the files out of the context: the same key" "$key" "$(output inputs)"
+echo changed > "${WORK}/project/util/run.sh"
+git -C "${WORK}/project" add -A
+out="$(inputs INSPECT=raw RAW="$(published "$key" "$revision")")"
+check "a change of a file of the context: built" "" "$(output same)"
+check_contains "a change of a file of the context: the reason" \
+  "the inputs changed since public.ecr.aws/zebrunner/x:3.1-develop-latest of eeeeeee: the image is built" "$out"
+changed="$(output inputs)"
+check "a change of a file of the context: another key" "1" "$([[ "$changed" != "$key" && -n "$changed" ]] && echo 1)"
+chmod +x "${WORK}/project/util/run.sh"
+git -C "${WORK}/project" add -A
+inputs INSPECT=missing > /dev/null
+check "a change of the mode of a file: another key" "1" "$([[ "$(output inputs)" != "$changed" ]] && echo 1)"
+key="$(output inputs)"
+inputs INSPECT=missing PLATFORMS=linux/amd64 > /dev/null
+check "other platforms: another key" "1" "$([[ "$(output inputs)" != "$key" ]] && echo 1)"
+inputs INSPECT=missing VERSION=3.2 LATEST=3.2-develop-latest > /dev/null
+check "another version: another key" "1" "$([[ "$(output inputs)" != "$key" ]] && echo 1)"
+inputs INSPECT=missing GITHUB_SHA=def5678def > /dev/null
+check "another commit of the same inputs: the same key" "$key" "$(output inputs)"
+echo "# changed" >> "${WORK}/project/.docker-publish/.github/workflows/docker-publish.yml"
+inputs INSPECT=missing > /dev/null
+check "another docker-publish.yml: another key" "1" "$([[ "$(output inputs)" != "$key" ]] && echo 1)"
+cp .github/workflows/docker-publish.yml "${WORK}/project/.docker-publish/.github/workflows/"
+out="$(inputs INSPECT=raw RAW='{"mediaType": "application/vnd.oci.image.manifest.v1+json"}')"
+check "an image without a key: built" "" "$(output same)"
+check_contains "an image without a key: the reason" "public.ecr.aws/zebrunner/x:3.1-develop-latest has no key: the image is built" "$out"
+out="$(inputs INSPECT=error)"
+check "the latest tag is not read: the step succeeds" "0" "$?"
+check "the latest tag is not read: built" "" "$(output same)"
+check "the latest tag is not read: the key for the merge" "$key" "$(output inputs)"
+check_contains "the latest tag is not read: the reason" \
+  "public.ecr.aws/zebrunner/x:3.1-develop-latest is not read (ERROR: unexpected status from HEAD request: 429 Too Many Requests): the image is built" "$out"
+for forced in GITHUB_EVENT_NAME=workflow_dispatch GITHUB_EVENT_NAME=schedule GITHUB_RUN_ATTEMPT=2; do
+  out="$(inputs INSPECT=raw RAW="$(published "$key" "$revision")" "$forced")"
+  check "${forced}: built" "|${key}" "$(output same)|$(output inputs)"
+  check "${forced}: the latest tag is not read" "" "$(calls docker)"
+done
+check_contains "a re-run: the reason" "a re-run (attempt 2): the image is built" "$out"
+echo '!' > "${WORK}/project/.dockerignore"
+git -C "${WORK}/project" add -A
+out="$(inputs INSPECT=raw RAW="$(published "$key" "$revision")")"
+check "a refused .dockerignore: the step succeeds" "0" "$?"
+check "a refused .dockerignore: built without a key" "" "$(cat "${WORK}/output")"
+check_contains "a refused .dockerignore: a warning" "::warning title=docker-publish::the inputs of the image are not known" "$out"
+
 # make: records its arguments, writes the digest $DIGEST into the --metadata-file of PUSH_OUTPUT
 stub make "(IFS='|'; echo \"make|\$*\") >> '${WORK}/calls.log'
 for arg in \"\$@\"; do
@@ -265,7 +421,7 @@ check_contains "the lookup fails: the error" \
   "::error title=docker-publish::public.ecr.aws/zebrunner/x:3.1 is not checked, a release is never overwritten: ERROR: unexpected status from HEAD request: 429 Too Many Requests" "$out"
 
 # merge <failures> <platforms> <digests...>: the step of the merge of a branch with the digests of the platforms
-# (linux-amd64, linux-arm64 in this order); IMAGE, LATEST and HEAD_SHA of the environment of the caller
+# (linux-amd64, linux-arm64 in this order); IMAGE, LATEST, INPUTS and HEAD_SHA of the environment of the caller
 merge() {
   rm -rf "${WORK}/runner"
   mkdir -p "${WORK}/runner/digests"
@@ -276,7 +432,7 @@ merge() {
   done
   run merge FAILURES="$1" PLATFORMS="$2" IMAGE_REPO=public.ecr.aws/zebrunner/x \
     IMAGE="${IMAGE:-public.ecr.aws/zebrunner/x:3.1-develop-latest}" LATEST="${LATEST-3.1-develop-latest}" \
-    HEAD_SHA="${HEAD_SHA:-abc1234def}" ${REF:+GITHUB_REF="$REF" GITHUB_REF_NAME="${REF#refs/tags/}"}
+    HEAD_SHA="${HEAD_SHA:-abc1234def}" INPUTS="${INPUTS:-}" ${REF:+GITHUB_REF="$REF" GITHUB_REF_NAME="${REF#refs/tags/}"}
 }
 
 section "the merge of the platforms of a branch"
@@ -296,6 +452,23 @@ check "a platform without its digest: the step fails" "1" "$?"
 check_contains "a platform without its digest: the error" "::error title=docker-publish::no digest of linux/arm64 from its build: ''" "$out"
 check "a platform without its digest: no merge" "" "$(calls docker)"
 
+section "the key of the inputs of a branch"
+key="$(printf 'f%.0s' {1..40})"
+annotations="--annotation|index:com.zebrunner.mcloud.inputs=${key}|--annotation|index:org.opencontainers.image.revision=abc1234def"
+out="$(INPUTS="$key" merge 0 linux/amd64,linux/arm64 "$digest_a" "$digest_b")"
+check "the step succeeds" "0" "$?"
+check "the index has the key and the commit" \
+  "buildx|imagetools|create|--tag|public.ecr.aws/zebrunner/x:3.1-develop-latest|${annotations}|public.ecr.aws/zebrunner/x@${digest_a}|public.ecr.aws/zebrunner/x@${digest_b}" \
+  "$(calls docker)"
+INPUTS="$key" merge 0 linux/amd64 "$digest_a" > /dev/null
+check "one platform: an index of it with the key" \
+  "buildx|imagetools|create|--tag|public.ecr.aws/zebrunner/x:3.1-develop-latest|${annotations}|public.ecr.aws/zebrunner/x@${digest_a}" \
+  "$(calls docker)"
+INPUTS="$key" IMAGE=public.ecr.aws/zebrunner/x:3.1 LATEST='' REF=refs/tags/3.1 merge 0 linux/amd64 "$digest_a" > /dev/null
+check "a release: no key, its manifest is tagged" \
+  "buildx|imagetools|create|--tag|public.ecr.aws/zebrunner/x:3.1|--prefer-index=false|public.ecr.aws/zebrunner/x@${digest_a}" \
+  "$(calls docker)"
+
 section "a newer commit of the branch"
 out="$(HEAD_SHA=def5678 merge 0 linux/amd64,linux/arm64 "$digest_a" "$digest_b")"
 check "the step succeeds" "0" "$?"
@@ -303,6 +476,32 @@ check "no merge" "" "$(calls docker)"
 check "moved=false" "moved=false" "$(cat "${WORK}/output")"
 check_contains "a notice" \
   "::notice title=docker-publish::develop is at def5678 now, public.ecr.aws/zebrunner/x:3.1-develop-latest is left to its run" "$out"
+
+# same <env...>: the step of the latest tag of the same inputs, the key $key
+same() {
+  run same IMAGE=public.ecr.aws/zebrunner/x:3.1-develop-latest INPUTS="$key" "$@"
+}
+
+section "the latest tag of the same inputs"
+out="$(same INSPECT=raw RAW="$(published "$key" "$(printf 'e%.0s' {1..40})")")"
+check "the same key: the step succeeds" "0" "$?"
+check "the same key: the latest tag is the image of the commit" "current=true" "$(cat "${WORK}/output")"
+check "the same key: nothing is merged" "buildx|imagetools|inspect|--raw|public.ecr.aws/zebrunner/x:3.1-develop-latest" "$(calls docker)"
+out="$(same HEAD_SHA=def5678 INSPECT=raw RAW="$(published "$key")")"
+check "a newer commit: the step succeeds" "0" "$?"
+check "a newer commit: current=false" "current=false" "$(cat "${WORK}/output")"
+check_contains "a newer commit: a notice" \
+  "::notice title=docker-publish::develop is at def5678 now, public.ecr.aws/zebrunner/x:3.1-develop-latest is left to its run" "$out"
+out="$(same INSPECT=raw RAW="$(published "other")")"
+check "moved to other inputs: the step fails" "1" "$?"
+check_contains "moved to other inputs: the error" \
+  "::error title=docker-publish::public.ecr.aws/zebrunner/x:3.1-develop-latest moved to other inputs after the check of this run: re-run all the jobs, a re-run builds the image" "$out"
+check "moved to other inputs: no output" "" "$(cat "${WORK}/output")"
+out="$(same INSPECT=error)"
+check "not read again: the step succeeds" "0" "$?"
+check "not read again: current=true" "current=true" "$(cat "${WORK}/output")"
+check_contains "not read again: a warning" \
+  "::warning title=docker-publish::public.ecr.aws/zebrunner/x:3.1-develop-latest is not checked again, it had the same inputs before" "$out"
 
 section "the merge of a release"
 out="$(IMAGE=public.ecr.aws/zebrunner/x:3.1 LATEST='' REF=refs/tags/3.1 HEAD_SHA=def5678 merge 0 linux/amd64,linux/arm64 "$digest_a" "$digest_b")"

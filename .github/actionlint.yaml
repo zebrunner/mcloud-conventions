@@ -1,12 +1,16 @@
 ---
 # actionlint 1.7.12 does not know the input `client-id` of actions/create-github-app-token@v3 yet (`app-id` is
 # deprecated there): its two errors are ignored in sync.yml only. Nor does it know the contexts job.workflow_* of
-# GitHub (rhysd/actionlint#757), ignored in lint.yml only. Remove this file when actionlint knows both.
+# GitHub (rhysd/actionlint#757), ignored in lint.yml and docker-publish.yml only. Remove this file when actionlint
+# knows both.
 paths:
   .github/workflows/sync.yml:
     ignore:
       - "missing input \"app-id\" which is required by action \"actions/create-github-app-token@v3\""
       - "input \"client-id\" is not defined in action \"actions/create-github-app-token@v3\""
   .github/workflows/lint.yml:
+    ignore:
+      - "property \"workflow_(repository|sha)\" is not defined in object type"
+  .github/workflows/docker-publish.yml:
     ignore:
       - "property \"workflow_(repository|sha)\" is not defined in object type"
