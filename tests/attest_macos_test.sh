@@ -3,7 +3,7 @@
 # with a local change or a commit that is not pushed is refused, the failed tests set no status, the passed ones set the
 # status `tests (macos-local)` of the commit with its tree, the versions and the number of the tests, and no log; a
 # tree attested before is not tested again; PR and REF are tested in a worktree; the runs of CI waiting for the macOS
-# runner run again.
+# runner run their job macos-gate again.
 source "$(dirname "$0")/lib.sh"
 cd "$REPO" || exit 1
 
@@ -226,26 +226,31 @@ rm g
 
 section "the runs of CI"
 RUNS="repos/zebrunner/x/actions/runs"
+JOBS="repos/zebrunner/x/actions/jobs"
 attested_on "$SHA"
 gh_answer "${RUNS}?head_sha=${SHA}&per_page=100" "$(printf '%s\n' '5 in_progress' '6 completed' '7 completed' \
-  '8 in_progress' '9 completed' '10 completed')"
+  '8 in_progress' '9 completed' '10 completed' '11 completed')"
 gh_answer "${RUNS}/5" in_progress
-gh_answer "${RUNS}/5/jobs?per_page=100" "queued "
-gh_answer "${RUNS}/6/jobs?per_page=100" "completed cancelled"
-gh_answer "${RUNS}/7/jobs?per_page=100" "completed success"
-gh_answer "${RUNS}/8/jobs?per_page=100" "in_progress "
-gh_answer "${RUNS}/9/jobs?per_page=100" "completed failure"
-gh_answer "${RUNS}/10/jobs?per_page=100" ""
+gh_answer "${RUNS}/5/jobs?per_page=100" "$(printf '%s\n' 'gate 50' 'macos queued ')"
+gh_answer "${RUNS}/6/jobs?per_page=100" "$(printf '%s\n' 'macos completed cancelled' 'gate 60')"
+gh_answer "${RUNS}/7/jobs?per_page=100" "$(printf '%s\n' 'gate 70' 'macos completed success')"
+gh_answer "${RUNS}/8/jobs?per_page=100" "$(printf '%s\n' 'gate 80' 'macos in_progress ')"
+gh_answer "${RUNS}/9/jobs?per_page=100" "$(printf '%s\n' 'gate 90' 'macos completed failure')"
+gh_answer "${RUNS}/10/jobs?per_page=100" "gate 100"
+gh_answer "${RUNS}/11/jobs?per_page=100" "macos completed cancelled"
 out="$(run)"
 check "the runs: the script succeeds" "0" "$?"
-check "the runs: waiting for the macOS runner cancelled, cancelled ones run again" "api|--method|POST|${RUNS}/5/cancel
-api|--method|POST|${RUNS}/5/rerun
-api|--method|POST|${RUNS}/6/rerun" "$(calls gh | grep -- '--method|POST|repos/zebrunner/x/actions')"
-check_contains "the runs: says so" "the run 5 of CI runs again (all the jobs)" "$out"
+check "the runs: waiting for the macOS runner cancelled, macos-gate of the cancelled ones runs again (not the run)" \
+  "api|--method|POST|${RUNS}/5/cancel
+api|--method|POST|${JOBS}/50/rerun
+api|--method|POST|${JOBS}/60/rerun" "$(calls gh | grep -- '--method|POST|repos/zebrunner/x/actions')"
+check_contains "the runs: says so" "the run 5 of CI runs macos-gate and the jobs after it again" "$out"
 check_contains "the runs: a failure on the runner is reported" "the run 9 of CI: the macOS runner failed the tests" "$out"
+check_contains "the runs: no job macos-gate, the hint" \
+  "the run 11 of CI was not run again: run its job macos-gate again by hand (Re-run job)" "$out"
 gh_answer "${RUNS}/5" in_progress
 out="$(run ATTEST_RERUN=false)"
 check "ATTEST_RERUN=false: no run is read" "" "$(calls gh | grep actions)"
-check_contains "ATTEST_RERUN=false: the hint" "take the status after Re-run all jobs" "$out"
+check_contains "ATTEST_RERUN=false: the hint" "take the status after Re-run job of macos-gate" "$out"
 
 finish
