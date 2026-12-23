@@ -4,6 +4,11 @@
 #     lint:
 #       uses: zebrunner/mcloud-conventions/.github/workflows/lint.yml@v1
 # The tag v1 is moved to a compatible change of this workflow, an incompatible one gets v2 (README.md).
+# The steps are skipped on the code that passed them before (README.md#the-tested-trees): the key is every file of the
+# checkout (the documentation too) with the salt of what the lint takes from outside of it: this lint.yml, the image of
+# the runner and the JDK. The records are artifacts of the run: no other permission is needed (the API of the artifacts
+# of a public repository is read without one; in a private one, without `actions: read`, it is a warning and the lint
+# runs).
 name: lint
 
 on:
@@ -27,25 +32,57 @@ jobs:
     timeout-minutes: ${{ inputs.timeout-minutes }}
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      # the tested-tree action and this lint.yml of the commit of this workflow (the tag v1 of the caller, the commit
+      # itself in mcloud-conventions), not a part of the checkout: git ls-files leaves it out
+      - name: The tested-tree action of this workflow
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .tested-tree
+          sparse-checkout: .github/actions/tested-tree/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: The salt of the key (what the lint takes from outside of the checkout)
+        id: salt
+        env:
+          JAVA_VERSION: ${{ inputs.java-version }}
+        run: |
+          lint="$(git -C .tested-tree rev-parse HEAD:.github/workflows/lint.yml)"
+          echo "salt=lint.yml ${lint}, image ${ImageOS:-unknown}, java ${JAVA_VERSION:-none}" >> "$GITHUB_OUTPUT"
+      - name: Did the code pass the lint before
+        id: tested
+        uses: ./.tested-tree/.github/actions/tested-tree
+        with:
+          jobs: lint
+          whole-tree: true
+          salt: ${{ steps.salt.outputs.salt }}
+      # the files of the action are not linted as the files of the checkout
+      - name: The action out of the checkout
+        if: steps.tested.outputs.tested != 'true'
+        run: mv .tested-tree "${RUNNER_TEMP}/tested-tree"
+      - if: steps.tested.outputs.tested != 'true'
+        uses: actions/setup-python@v7
         with:
           python-version: "3.13"
-      - if: ${{ inputs.java-version != '' }}
+      - if: ${{ inputs.java-version != '' && steps.tested.outputs.tested != 'true' }}
         uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: ${{ inputs.java-version }}
           cache: maven
       - name: Install linters
+        if: steps.tested.outputs.tested != 'true'
         run: pip install -r tests/requirements-lint.txt
       - name: Lint the project files (tests/lint.sh)
+        if: steps.tested.outputs.tested != 'true'
         run: tests/lint.sh
         env:
           # with a JDK the Maven of the runner runs the Java checks, no image pull is needed
           MVN: ${{ inputs.java-version != '' && 'mvn' || '' }}
           JUNIT_DIR: ${{ runner.temp }}/junit
       - name: Lint report
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.tested.outputs.tested != 'true' }}
         uses: mikepenz/action-junit-report@a16be3a69023e9bd7e748ede768b3282ea7b30ce # v6.7.1
         with:
           report_paths: ${{ runner.temp }}/junit/*.xml
@@ -55,8 +92,18 @@ jobs:
           detailed_summary: true
           require_tests: true
       - name: Upload lint JUnit XML
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.tested.outputs.tested != 'true' }}
         uses: actions/upload-artifact@v7
         with:
           name: junit-lint
           path: ${{ runner.temp }}/junit/
+      - name: The action back for the record
+        if: steps.tested.outputs.tested != 'true'
+        run: mv "${RUNNER_TEMP}/tested-tree" .tested-tree
+      - name: The record of the lint
+        if: steps.tested.outputs.tested != 'true'
+        uses: ./.tested-tree/.github/actions/tested-tree
+        with:
+          mode: record
+          jobs: lint
+          key: ${{ steps.tested.outputs.key }}
