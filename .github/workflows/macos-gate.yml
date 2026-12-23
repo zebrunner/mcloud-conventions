@@ -15,6 +15,10 @@
 # or, for a merge (a pull request, a release on main), of its second parent with the same tree; the status names the
 # tree, so it is the one of `make attest-macos`. No attester (a pull request of a fork gets no secret, Dependabot gets
 # the Dependabot secret of the same name) or an error of the API: the macOS runner runs the tests (tests/macos_gate_test.sh).
+# A merge group (`merge_group`, README.md#the-merge-queue) is covered too by a commit with the same files of the macOS
+# tests (the regular expressions of `.github/macos-paths` of the repository): a parent of the group commit or the head
+# of its pull request that is attested or has the record `tests (macos-latest)` of the tested trees; then the job
+# records `tests (macos-latest)` for the code of the group, so that its push does not ask for the macOS runner again.
 # The tag v1 is moved to a compatible change of this workflow, an incompatible one gets v2 (README.md).
 name: macos-gate
 
@@ -26,7 +30,7 @@ on:
         required: false
     outputs:
       attested:
-        description: "`true` when the macOS tests of the commit are attested, `false` otherwise"
+        description: "`true` when the macOS tests of the commit are attested (or covered in a merge group), `false` otherwise"
         value: ${{ jobs.macos-gate.outputs.attested }}
 
 permissions:
@@ -42,6 +46,103 @@ jobs:
     outputs:
       attested: ${{ steps.gate.outputs.attested }}
     steps:
+      # a merge group: the commits that may have the same files of the macOS tests, their records of the tested trees
+      # (the public artifacts of the repository, no `actions: read`)
+      - uses: actions/checkout@v7
+        if: github.event_name == 'merge_group'
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: The commits with the files of the macOS tests of the merge group
+        id: candidates
+        if: github.event_name == 'merge_group'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          HEAD_REF: ${{ github.event.merge_group.head_ref }}
+          PATHS: .github/macos-paths
+        run: |
+          # the files of the macOS tests: extended regular expressions from the start of a path, one a line, # comments
+          if [[ ! -f "$PATHS" ]]; then
+            echo "no ${PATHS}: only an attestation of the commit of the merge group counts"
+            exit 0
+          fi
+          paths="$(sed -E 's/#.*//; s/[[:space:]]+//g; /^$/d' "$PATHS" | paste -sd '|' -)"
+          status=0
+          grep -qE "^(${paths})" <<< "" || status=$?
+          if [[ -z "$paths" || "$status" -gt 1 ]]; then
+            echo "::warning title=macos-gate::${PATHS} has no valid regular expression: only an attestation of the commit counts"
+            exit 0
+          fi
+
+          # the parents of the commit (the base and, of a merge, the head of the pull request) and the head of the pull
+          # request of the group (gh-readonly-queue/<base>/pr-<number>-<sha>; another merge method has no merge commit)
+          read -r -a commits <<< "$(git rev-list --parents --max-count=1 "$SHA")"
+          commits=("${commits[@]:1}")
+          if [[ "$HEAD_REF" =~ /pr-([0-9]+)-[0-9a-f]+$ ]]; then
+            if ! head="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${BASH_REMATCH[1]}" --jq .head.sha 2>&1)" ||
+              [[ ! "$head" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::warning title=macos-gate::the pull request ${BASH_REMATCH[1]} is not read (${head}): its head is not checked"
+            elif [[ " ${commits[*]} " != *" ${head} "* ]]; then
+              commits+=("$head")
+            fi
+          fi
+
+          # a commit whose diff to the group has no file of the macOS tests: its attestation or record covers the group
+          candidates=""
+          first=""
+          second=""
+          for sha in "${commits[@]}"; do
+            if ! git cat-file -e "${sha}^{commit}" 2> /dev/null &&
+              ! git fetch --quiet --no-tags --depth=1 origin "$sha"; then
+              echo "::warning title=macos-gate::the commit ${sha} is not fetched: it is not checked"
+              continue
+            fi
+            if ! files="$(git diff --name-only "$sha" "$SHA")"; then
+              echo "::warning title=macos-gate::the diff of ${sha} is not read: it is not checked"
+              continue
+            fi
+            if grep -qE "^(${paths})" <<< "$files"; then
+              echo "${sha}: the merge group changes files of the macOS tests"
+              continue
+            fi
+            echo "${sha}: the same files of the macOS tests as the merge group"
+            candidates+="${sha} $(git rev-parse "${sha}^{tree}")"$'\n'
+            if [[ -z "$first" ]]; then
+              first="$sha"
+            elif [[ -z "$second" ]]; then
+              second="$sha"
+            fi
+          done
+          {
+            echo "first=${first}"
+            echo "second=${second}"
+            echo "candidates<<EOF_CANDIDATES"
+            printf '%s' "$candidates"
+            echo "EOF_CANDIDATES"
+          } >> "$GITHUB_OUTPUT"
+      - name: The first commit is checked out
+        if: steps.candidates.outputs.first != ''
+        env:
+          SHA: ${{ steps.candidates.outputs.first }}
+        run: git checkout --quiet --detach "$SHA"
+      - name: The macOS tests passed on the first commit
+        id: first
+        if: steps.candidates.outputs.first != ''
+        uses: zebrunner/mcloud-conventions/.github/actions/tested-tree@v1
+        with:
+          jobs: tests (macos-latest)
+      - name: The second commit is checked out
+        if: steps.candidates.outputs.second != ''
+        env:
+          SHA: ${{ steps.candidates.outputs.second }}
+        run: git checkout --quiet --detach "$SHA"
+      - name: The macOS tests passed on the second commit
+        id: second
+        if: steps.candidates.outputs.second != ''
+        uses: zebrunner/mcloud-conventions/.github/actions/tested-tree@v1
+        with:
+          jobs: tests (macos-latest)
       - name: The macOS tests are attested on a Mac
         id: gate
         env:
@@ -49,6 +150,11 @@ jobs:
           SHA: ${{ github.sha }}
           CONTEXT: tests (macos-local)
           ATTESTERS: ${{ secrets.attesters }}
+          # a merge group: the commits with its files of the macOS tests (`<sha> <tree>` lines), the ones with a record
+          CANDIDATES: ${{ steps.candidates.outputs.candidates }}
+          RECORDED: >-
+            ${{ steps.first.outputs.tested == 'true' && steps.candidates.outputs.first || '' }}
+            ${{ steps.second.outputs.tested == 'true' && steps.candidates.outputs.second || '' }}
         run: |
           # attest <attested> <message>: the output and the job summary, never a failure of the job; the messages do
           # not name the attester
@@ -82,6 +188,11 @@ jobs:
             echo "::add-mask::${login}"
             logins="${logins:+${logins}, }\"${login}\""
           done
+          # a merge group: a commit with its files of the macOS tests passed them (the record of the tested trees)
+          read -r recorded _ <<< "${RECORDED:-}"
+          if [[ -n "$recorded" ]]; then
+            attest true "the macOS tests passed on ${recorded} (its record), the merge group changes none of their files: the macOS runner is skipped"
+          fi
           if [[ -z "$logins" ]]; then
             attest false "no attester (the secret attesters, a Dependabot secret too, none for a fork): the macOS runner runs the tests"
           fi
@@ -92,19 +203,45 @@ jobs:
             attest false "the commit is not read: the macOS runner runs the tests"
           fi
           read -r tree second <<< "$commit"
+          # the commits whose attestation of their tree counts, the note of the message
           shas=("$SHA")
+          trees=("$tree")
+          notes=("")
           # a merge: its second parent (the head of a pull request, develop in a release) is what was tested on the Mac
           if [[ -n "$second" ]]; then
             second_tree="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${second}" --jq .commit.tree.sha 2> /dev/null || true)"
             if [[ "$second_tree" == "$tree" ]]; then
               shas+=("$second")
+              trees+=("$tree")
+              notes+=("")
             fi
           fi
-          for sha in "${shas[@]}"; do
-            if ! result="$(state "$sha" "$tree" 2>&1)"; then
+          # a merge group: a commit with its files of the macOS tests, attested with its own tree
+          while read -r sha sha_tree; do
+            if [[ -n "$sha" && " ${shas[*]} " != *" ${sha} "* ]]; then
+              shas+=("$sha")
+              trees+=("$sha_tree")
+              notes+=(", the merge group changes none of the files of the macOS tests")
+            fi
+          done <<< "${CANDIDATES:-}"
+          for i in "${!shas[@]}"; do
+            sha="${shas[i]}"
+            if ! result="$(state "$sha" "${trees[i]}" 2>&1)"; then
               echo "::warning title=macos-gate::the statuses of ${sha} are not read (${result}): the macOS runner runs the tests"
             elif [[ "$result" == success ]]; then
-              attest true "attested on ${sha} (make attest-macos): the macOS runner is skipped"
+              attest true "attested on ${sha} (make attest-macos)${notes[i]}: the macOS runner is skipped"
             fi
           done
           attest false "no '${CONTEXT}' of an attester on ${shas[*]}: the macOS runner runs the tests"
+      # a merge group covered: its push (the same commit) and the merge groups after it find the record
+      - name: The commit of the merge group is checked out
+        if: github.event_name == 'merge_group' && steps.gate.outputs.attested == 'true'
+        env:
+          SHA: ${{ github.sha }}
+        run: git checkout --quiet --detach "$SHA"
+      - name: The record of the macOS tests of the merge group
+        if: github.event_name == 'merge_group' && steps.gate.outputs.attested == 'true'
+        uses: zebrunner/mcloud-conventions/.github/actions/tested-tree@v1
+        with:
+          mode: record
+          jobs: tests (macos-latest)
