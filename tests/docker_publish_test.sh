@@ -1,7 +1,8 @@
 #!/bin/bash
 # Tests of the scripts of .github/workflows/docker-publish.yml, run with make, git, gh, docker, aws and sleep stubs: the
-# tags and the platforms of the image from VERSION and the Makefile (a release of a tag of git), the catalog of the
-# gallery from .github/gallery/, the commit of a release on main, the push role of the repository, the build context of
+# tags and the platforms of the image from the branch or the tag of git (with VERSION of a repository that is not
+# migrated) and the Makefile, the catalog of the gallery from .github/gallery/, the commit of a release on main and
+# newer than the releases before, the push role of the repository, the build context of
 # .dockerignore (.github/scripts/docker_context.py) and the key of the inputs of the image (the build skipped on the same
 # key), the push of a platform by digest (make push), a release that is published already, the merge of the platforms
 # (retried while ECR Public does not serve them yet, the latest tag of a branch is left to a newer commit, the key of a
@@ -23,6 +24,7 @@ for job, name, script in [
     ("prepare", "The tags and the platforms of the image", "tags"),
     ("prepare", "The catalog of the gallery", "catalog"),
     ("prepare", "The commit of the release is on main", "main"),
+    ("prepare", "The release is newer than the releases before", "newer"),
     ("prepare", "The push role", "role"),
     ("prepare", "The inputs of the image", "inputs"),
     ("build", "Build and push the image (make push)", "push"),
@@ -38,9 +40,12 @@ EOF_PY
 
 mkdir -p "${WORK}/bin"
 record_stub sleep
-# git ls-remote: the head of the branch is $HEAD_SHA; the other commands are the ones of git
+# git ls-remote: the tags of $TAGS (separated by spaces) with --tags, the head of the branch $HEAD_SHA otherwise; the
+# other commands are the ones of git
 real_git="$(command -v git)"
-stub git "if [[ \"\$1\" == ls-remote ]]; then printf '%s\trefs/heads/develop\n' \"\$HEAD_SHA\"; else exec '${real_git}' \"\$@\"; fi"
+stub git "if [[ \"\$1 \$2\" == 'ls-remote --tags' ]]; then
+  for tag in \$TAGS; do printf '%s\trefs/tags/%s\n' \"\$HEAD_SHA\" \"\$tag\"; done
+elif [[ \"\$1\" == ls-remote ]]; then printf '%s\trefs/heads/develop\n' \"\$HEAD_SHA\"; else exec '${real_git}' \"\$@\"; fi"
 # gh api: the status $STATUS of the compare, fails without it
 stub gh "(IFS='|'; echo \"gh|\$*\") >> '${WORK}/calls.log'
 [[ -n \"\$STATUS\" ]] || { echo 'HTTP 404: Not Found' >&2; exit 1; }
@@ -75,7 +80,7 @@ run() {
   : > "${WORK}/output"
   : > "${WORK}/summary"
   env PATH="${WORK}/bin:${PATH}" FAILURES=0 HEAD_SHA=abc1234def GITHUB_SHA=abc1234def GITHUB_REF=refs/heads/develop \
-    GITHUB_REF_NAME=develop GITHUB_REPOSITORY=zebrunner/x STATUS= INSPECT= RAW= GITHUB_OUTPUT="${WORK}/output" RUNNER_TEMP="${WORK}/runner" \
+    GITHUB_REF_NAME=develop GITHUB_REPOSITORY=zebrunner/x STATUS= INSPECT= RAW= TAGS= GITHUB_OUTPUT="${WORK}/output" RUNNER_TEMP="${WORK}/runner" \
     GITHUB_STEP_SUMMARY="${WORK}/summary" GITHUB_EVENT_NAME=push GITHUB_RUN_ATTEMPT=1 \
     "$@" bash -e "${WORK}/${script}.sh" 2>&1
 }
@@ -85,8 +90,8 @@ output() {
   sed -n "s/^$1=//p" "${WORK}/output"
 }
 
-# project <platforms> [new|old|none]: ${WORK}/project with VERSION and a Makefile whose make push takes PUSH_OUTPUT (new),
-# does not (old, before the push by digest) or has no PLATFORMS (none)
+# project <platforms> [new|old|none]: ${WORK}/project with VERSION 3.1 (a repository that is not migrated) and a
+# Makefile whose make push takes PUSH_OUTPUT (new), does not (old, before the push by digest) or has no PLATFORMS (none)
 # shellcheck disable=SC2016 # the variables of make
 project() {
   rm -rf "${WORK}/project"
@@ -150,6 +155,54 @@ echo 3.1-rc > "${WORK}/project/VERSION"
 out="$(tags GITHUB_REF=refs/tags/3.1-rc GITHUB_REF_NAME=3.1-rc)"
 check "a tag of a VERSION that is not a release: the step fails" "1" "$?"
 check_contains "a tag of a VERSION that is not a release: the error" "VERSION is the release in work, e.g. 3.1: '3.1-rc'" "$out"
+
+section "the tags without VERSION"
+project linux/amd64,linux/arm64
+rm "${WORK}/project/VERSION"
+out="$(tags)"
+check "the step succeeds" "0" "$?"
+check "the image is the latest tag of the branch, no version" "public.ecr.aws/zebrunner/x:develop-latest" "$(output image)"
+check "the tag of the build: the branch and the commit" "develop-abc1234" "$(output tag)"
+check "the latest tag" "develop-latest" "$(output latest)"
+check "no version" "" "$(output version)"
+tags GITHUB_REF=refs/heads/feature GITHUB_REF_NAME=feature > /dev/null
+check "another branch" "feature-abc1234|feature-latest" "$(output tag)|$(output latest)"
+
+section "the tags of a release without VERSION"
+out="$(tags GITHUB_REF=refs/tags/3.2 GITHUB_REF_NAME=3.2)"
+check "X.Y: the step succeeds" "0" "$?"
+check "X.Y: the image of the version, no latest tag" "public.ecr.aws/zebrunner/x:3.2|3.2|" \
+  "$(output image)|$(output tag)|$(output latest)"
+tags GITHUB_REF=refs/tags/3.2.1 GITHUB_REF_NAME=3.2.1 > /dev/null
+check "X.Y.Z: the image of the version" "public.ecr.aws/zebrunner/x:3.2.1" "$(output image)"
+for tag in v1 3 3.2.1.1 3.2-rc1; do
+  out="$(tags GITHUB_REF="refs/tags/${tag}" GITHUB_REF_NAME="$tag")"
+  check "the tag ${tag}: the step fails" "1|" "$?|$(cat "${WORK}/output")"
+done
+check_contains "a tag that is not a version: the error" \
+  "::error title=docker-publish::the tag 3.2-rc1 is not a release: X.Y or X.Y.Z, e.g. 3.2 or 3.2.1" "$out"
+
+# newer <tag> <tags>: the step of the release newer than the releases before in ${WORK}/project
+newer() {
+  (cd "${WORK}/project" && run newer GITHUB_REF="refs/tags/$1" GITHUB_REF_NAME="$1" TAGS="$2")
+}
+
+section "the release is newer than the releases before"
+out="$(newer 3.2 "")"
+check "the first release: the step succeeds" "0" "$?"
+out="$(newer 3.2 "v1 3.1 3.1.4 3.2 3.10-rc1")"
+check "greater than the releases: the step succeeds" "0" "$?"
+out="$(newer 3.10 "3.9.9")"
+check "the numbers are compared, not the text: the step succeeds" "0" "$?"
+out="$(newer 3.1.3 "3.1 3.1.4")"
+check "a version before the newest release: the step fails" "1" "$?"
+check_contains "a version before the newest release: the error" \
+  "::error title=docker-publish::the tag 3.1.3 is not greater than the release 3.1.4: a release is a new version" "$out"
+out="$(newer 3.1.0 "3.1")"
+check "the version of a release: the step fails" "1" "$?"
+echo 3.1 > "${WORK}/project/VERSION"
+out="$(newer 3.1 "3.2")"
+check "VERSION: the release in work, the step succeeds" "0" "$?"
 
 # main <status of the compare>: the step of the commit of a release on main
 main() {
@@ -365,6 +418,16 @@ for forced in GITHUB_EVENT_NAME=workflow_dispatch GITHUB_EVENT_NAME=schedule GIT
   check "${forced}: the latest tag is not read" "" "$(calls docker)"
 done
 check_contains "a re-run: the reason" "a re-run (attempt 2): the image is built" "$out"
+out="$(inputs INSPECT=missing VERSION= LATEST=develop-latest)"
+check "no VERSION: the latest tag of the branch is read" "buildx|imagetools|inspect|--raw|public.ecr.aws/zebrunner/x:develop-latest" \
+  "$(calls docker)"
+check_contains "no VERSION: the first run builds" "no public.ecr.aws/zebrunner/x:develop-latest yet: the image is built" "$out"
+unversioned="$(output inputs)"
+check "no VERSION: another key" "1" "$([[ "$unversioned" != "$key" && -n "$unversioned" ]] && echo 1)"
+out="$(inputs INSPECT=raw RAW="$(published "$unversioned" "$revision")" VERSION= LATEST=develop-latest)"
+check "no VERSION, the same key: the build is skipped" "true" "$(output same)"
+check_contains "no VERSION, the same key: a notice" \
+  "public.ecr.aws/zebrunner/x:develop-latest is the image of eeeeeee with the same inputs: the build is skipped" "$out"
 echo '!' > "${WORK}/project/.dockerignore"
 git -C "${WORK}/project" add -A
 out="$(inputs INSPECT=raw RAW="$(published "$key" "$revision")")"
@@ -657,6 +720,7 @@ kept() {
   kept
   image sha256:sha "$index_type" "$old_utc" 3.1-develop-1111111
   image sha256:other "$index_type" "$old_utc" 3.0-develop-latest
+  image sha256:branch-sha "$manifest_type" "$old_utc" develop-2222222 feature-3333333
 } | jq -s '{imageDetails: .}' > "${WORK}/describe-1.json"
 kept | jq -s '{imageDetails: .}' > "${WORK}/describe-2.json"
 mkdir -p "${WORK}/manifests"
@@ -698,8 +762,17 @@ cat '${WORK}/manifests/'\"\$digest\""
 earlier() {
   rm -rf "${WORK}/runner" "${WORK}/describes"
   mkdir -p "${WORK}/runner"
-  run cleanup IMAGE_REPO=public.ecr.aws/zebrunner/x LATEST=3.1-develop-latest DESCRIBE_FAILS= DELETE_FAILS= DELETE_ERROR= "$@"
+  run cleanup IMAGE_REPO=public.ecr.aws/zebrunner/x LATEST=3.1-develop-latest VERSION=3.1 DESCRIBE_FAILS= DELETE_FAILS= \
+    DELETE_ERROR= "$@"
 }
+
+section "the deletion without VERSION"
+out="$(earlier VERSION= LATEST=develop-latest)"
+check "the step succeeds" "0" "$?"
+check "the deleted: the tags of the commits of develop, the latest tags of the versions stay" \
+  '["3.1-develop-1111111","develop-2222222"]
+["sha256:moved"]
+["sha256:p-moved","sha256:p-sha","sha256:p-orphan"]' "$(calls ids)"
 
 section "the deletion of the earlier images of the branch"
 out="$(earlier)"

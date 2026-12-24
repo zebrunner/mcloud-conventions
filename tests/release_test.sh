@@ -1,7 +1,8 @@
 #!/bin/bash
-# Tests of the scripts of .github/workflows/release.yml, run with a gh stub: the tag of git is the release in work of
-# VERSION (and the image is the one of the release), the commit of the tag is on main, the GitHub release with the image
-# before the generated notes, an existing release is not changed.
+# Tests of the scripts of .github/workflows/release.yml, run with gh and git stubs: the tag of git is a version X.Y or
+# X.Y.Z greater than every release before it, or the release in work of VERSION in a repository that still has it (and
+# the image is the one of the release), the commit of the tag is on main, the GitHub release with the image before the
+# generated notes, an existing release is not changed.
 source "$(dirname "$0")/lib.sh"
 cd "$REPO" || exit 1
 
@@ -15,7 +16,8 @@ import yaml
 with open(".github/workflows/release.yml") as file:
     steps = yaml.safe_load(file)["jobs"]["release"]["steps"]
 for name, script in [
-    ("The tag is the release in work", "tag"),
+    ("The tag is the version of the release", "tag"),
+    ("The release is newer than the releases before", "newer"),
     ("The commit of the release is on main", "main"),
     ("The GitHub release", "release"),
 ]:
@@ -43,24 +45,46 @@ case \"\$1 \$2\" in
   [[ \"\$CREATE\" != fail ]] || { echo 'HTTP 422: Validation Failed' >&2; exit 1; }
   ;;
 esac"
+# git ls-remote --tags --refs origin: the tags of $TAGS (separated by spaces), fails with TAGS=fail
+stub git "(IFS='|'; echo \"git|\$*\") >> '${WORK}/calls.log'
+[[ \"\$TAGS\" != fail ]] || { echo 'fatal: unable to access the repository' >&2; exit 128; }
+for tag in \$TAGS; do printf '%s\trefs/tags/%s\n' 0123456789abcdef0123456789abcdef01234567 \"\$tag\"; done"
 mkdir -p "${WORK}/project"
 
-# run <script> <env...>: runs the script of a step in ${WORK}/project (VERSION 3.1) with the stub and the variables of
-# GitHub of the tag 3.1, its output and status
+# run <script> <env...>: runs the script of a step in ${WORK}/project with the stubs and the variables of GitHub of the
+# tag 3.1, its output and status; the project has VERSION 3.1 with OLD=true (a repository that is not migrated), none
+# otherwise
 run() {
   local script="$1"
   shift
   reset_calls
-  rm -rf "${WORK}/runner" "${WORK}/notes"
+  rm -rf "${WORK}/runner" "${WORK}/notes" "${WORK}/project/VERSION"
   mkdir -p "${WORK}/runner"
   : > "${WORK}/summary"
-  echo 3.1 > "${WORK}/project/VERSION"
+  [[ "$OLD" != true ]] || echo 3.1 > "${WORK}/project/VERSION"
   (cd "${WORK}/project" && env PATH="${WORK}/bin:${PATH}" GITHUB_REF=refs/tags/3.1 GITHUB_REF_NAME=3.1 \
     GITHUB_SHA=abc1234def GITHUB_REPOSITORY=zebrunner/x RUNNER_TEMP="${WORK}/runner" \
-    GITHUB_STEP_SUMMARY="${WORK}/summary" IMAGE= STATUS= EXISTS= CREATE= "$@" bash -e "${WORK}/${script}.sh" 2>&1)
+    GITHUB_STEP_SUMMARY="${WORK}/summary" IMAGE= STATUS= EXISTS= CREATE= TAGS= "$@" bash -e "${WORK}/${script}.sh" 2>&1)
 }
 
-section "the tag is the release in work"
+section "the tag is the version of the release"
+out="$(run tag)"
+check "a version X.Y: the step succeeds" "0" "$?"
+out="$(run tag GITHUB_REF=refs/tags/3.1.2 GITHUB_REF_NAME=3.1.2 IMAGE=public.ecr.aws/zebrunner/x:3.1.2)"
+check "a version X.Y.Z and its image: the step succeeds" "0" "$?"
+for tag in 3 3.1.2.1 v3.1 3.1-rc1 3.1.; do
+  out="$(run tag GITHUB_REF="refs/tags/${tag}" GITHUB_REF_NAME="$tag")"
+  check "the tag ${tag}: the step fails" "1" "$?"
+done
+check_contains "a tag that is not a version: the error" \
+  "::error title=release::the tag 3.1. is not a release: X.Y or X.Y.Z, e.g. 3.2 or 3.2.1" "$out"
+out="$(run tag IMAGE=public.ecr.aws/zebrunner/x:3.1-develop-abc1234)"
+check "no VERSION, an image of another tag: the step fails" "1" "$?"
+check_contains "no VERSION, an image of another tag: the error" \
+  "::error title=release::the image public.ecr.aws/zebrunner/x:3.1-develop-abc1234 is not the one of the release 3.1" "$out"
+
+section "the tag is the release in work of VERSION"
+OLD=true
 out="$(run tag)"
 check "the tag of VERSION: the step succeeds" "0" "$?"
 out="$(run tag IMAGE=public.ecr.aws/zebrunner/x:3.1)"
@@ -81,6 +105,40 @@ out="$(cd "${WORK}/project" && printf '3.1\n3.2\n' > VERSION && env GITHUB_REF=r
 check "a VERSION of two lines: the step fails" "1" "$?"
 check_contains "a VERSION of two lines: the error" \
   "::error file=VERSION,title=release::the tag 3.1 is not the release in work of VERSION: '3.13.2'" "$out"
+out="$(run newer TAGS='3.2 3.1.5')"
+check "VERSION: the tags of the releases are not read" "0|" "$?|$(calls git)"
+OLD=""
+
+# newer <tag> <tags>: the step of the release newer than the releases before for the tag
+newer() {
+  run newer GITHUB_REF="refs/tags/$1" GITHUB_REF_NAME="$1" TAGS="$2"
+}
+
+section "the release is newer than the releases before"
+out="$(newer 3.1 "")"
+check "the first release: the step succeeds" "0" "$?"
+check "the tags of the repository" "ls-remote|--tags|--refs|origin" "$(calls git)"
+out="$(newer 3.2 "v1 2.0 3.1 3.1.4 2.10 3.1-rc1 3.2")"
+check "a minor after the releases of numbers, the tag itself and the other tags left out: the step succeeds" "0" "$?"
+out="$(newer 3.1.5 "3.1 3.1.4 3.0.9")"
+check "a patch: the step succeeds" "0" "$?"
+out="$(newer 3.10 "3.9.9 3.2")"
+check "the numbers are compared, not the text: the step succeeds" "0" "$?"
+out="$(newer 4.0 "3 2.99")"
+check "a major: the step succeeds" "0" "$?"
+out="$(newer 3.1.3 "3.1 3.1.4 3.0.9")"
+check "a version before the newest release: the step fails" "1" "$?"
+check_contains "a version before the newest release: the error" \
+  "::error title=release::the tag 3.1.3 is not greater than the release 3.1.4: a release is a new version" "$out"
+out="$(newer 3.2.0 "3.1 3.2")"
+check "the version of a release, 3.2.0 is 3.2: the step fails" "1" "$?"
+check_contains "the version of a release: the error" "the tag 3.2.0 is not greater than the release 3.2" "$out"
+out="$(newer 3.9 "3.10 3.08")"
+check "3.9 is before 3.10: the step fails" "1" "$?"
+out="$(newer 3.2 fail)"
+check "the tags are not read: the step fails" "1" "$?"
+check_contains "the tags are not read: the error" \
+  "::error title=release::the tags of the repository are not read: fatal: unable to access the repository" "$out"
 
 section "the commit of the release is on main"
 out="$(run main STATUS=identical)"

@@ -9,16 +9,17 @@
 #         contents: read
 #         id-token: write
 #       uses: zebrunner/mcloud-conventions/.github/workflows/docker-publish.yml@v1
-# `make push` of the repository builds <version>-<branch>-<sha> (the first 7 characters of the commit, the version label
-# of the image), <version> is the file VERSION of the repository, the release in work (CONVENTIONS.md#versions). Each
-# platform of PLATFORMS of the Makefile is built on a runner of its own (arm64 on an arm64 runner, no QEMU) and pushed by
-# digest (PUSH_OUTPUT of make push, its cache in PUSH_CACHE); a Makefile without PUSH_OUTPUT is refused
-# (CONVENTIONS.md#makefile). The platforms of a branch are merged into its only tag, <version>-<branch>-latest, only
-# while the commit is still the head of the branch, so a slower run of an older commit does not take it back; the merge
-# is retried while ECR Public does not serve the pushed manifests yet (tests/docker_publish_test.sh). Then the earlier
-# images of the branch are deleted: its other tags (<version>-<branch>-<sha> of before, <version>-<branch>-latest of
-# another version), the untagged indexes and the untagged manifests of a day ago that no tagged image references; the
-# releases and the other tags are never deleted.
+# `make push` of the repository builds <branch>-<sha> (the first 7 characters of the commit, the version label of the
+# image); a repository that still has the file VERSION, the release in work, builds <version>-<branch>-<sha> (until it is
+# migrated, CONVENTIONS.md#versions). Each platform of PLATFORMS of the Makefile is built on a runner of its own (arm64 on
+# an arm64 runner, no QEMU) and pushed by digest (PUSH_OUTPUT of make push, its cache in PUSH_CACHE); a Makefile without
+# PUSH_OUTPUT is refused (CONVENTIONS.md#makefile). The platforms of a branch are merged into its only tag,
+# <branch>-latest (<version>-<branch>-latest with VERSION), only while the commit is still the head of the branch, so a
+# slower run of an older commit does not take it back; the merge is retried while ECR Public does not serve the pushed
+# manifests yet (tests/docker_publish_test.sh). Then the earlier images of the branch are deleted: its other tags
+# (<branch>-<sha> and <version>-<branch>-<sha> of before; with VERSION also <version>-<branch>-latest of another
+# version, without it they stay for the hosts that still take them), the untagged indexes and the untagged manifests of
+# a day ago that no tagged image references; the releases and the other tags are never deleted.
 # With the latest tag the page of the repository in the ECR Public Gallery is set from .github/gallery/ of the commit
 # (description.txt, about.md, usage.md) and the platforms of PLATFORMS; a repository without it keeps its page.
 # The image of a branch is not built again when its inputs did not change (README.md#the-skipped-builds): the key of the
@@ -26,11 +27,11 @@
 # this workflow is an annotation of the latest tag; when the latest tag has the key of the commit, the build, the merge
 # and the deletion are skipped and the latest tag stays the image of the commit that changed the inputs last (its
 # version label). A manual or a scheduled run, a re-run and a release always build.
-# A tag of git is a release (CONVENTIONS.md#versions): the tag is VERSION and its commit is on main, the image is
-# <version>, no latest tag is moved and nothing is deleted; an image of the release that is published already is never
-# overwritten. The login uses the push role of the repository, github-actions-ecr-push-<the name of the GitHub
-# repository>: it can push and delete only the images of its repository and only from this workflow at v1 on develop or
-# on a tag of git (README.md#the-push-to-publicecraws).
+# A tag of git is a release (CONVENTIONS.md#versions): the tag is X.Y or X.Y.Z, greater than every release before it
+# (VERSION with VERSION), and its commit is on main, the image is <version>, no latest tag is moved and nothing is
+# deleted; an image of the release that is published already is never overwritten. The login uses the push role of the
+# repository, github-actions-ecr-push-<the name of the GitHub repository>: it can push and delete only the images of its
+# repository and only from this workflow at v1 on develop or on a tag of git (README.md#the-push-to-publicecraws).
 # The tag v1 is moved to a compatible change of this workflow, an incompatible one gets v2 (README.md).
 name: docker-publish
 
@@ -53,15 +54,15 @@ on:
         default: 60
     outputs:
       image:
-        description: the pushed image, <image-repo>:<version> of a release, <image-repo>:<version>-<branch>-latest of a branch
+        description: the pushed image, <image-repo>:<version> of a release, <image-repo>:<branch>-latest of a branch
         value: ${{ jobs.publish.outputs.image }}
       latest:
         description: >-
-          `true` when <version>-<branch>-latest is the image of the commit: moved to it, or the image of the same inputs
-          (the build skipped); never for a release
+          `true` when <branch>-latest is the image of the commit: moved to it, or the image of the same inputs (the
+          build skipped); never for a release
         value: ${{ jobs.publish.outputs.latest }}
       skipped:
-        description: "`true` when the build is skipped: <version>-<branch>-latest is the image of the same inputs"
+        description: "`true` when the build is skipped: <branch>-latest is the image of the same inputs"
         value: ${{ jobs.prepare.outputs.same == 'true' }}
 
 permissions:
@@ -97,24 +98,33 @@ jobs:
             echo "::error title=docker-publish::${GITHUB_REF} is neither a tag of git nor a branch whose name can be a part of a docker tag"
             exit 1
           fi
-          version="$(tr -d '[:space:]' 2> /dev/null < VERSION || true)"
-          if [[ ! "$version" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
-            echo "::error file=VERSION,title=docker-publish::VERSION is the release in work, e.g. 3.1: '${version}'"
-            exit 1
+          # the version is the tag of a release; a repository that still has VERSION, the release in work, puts it into
+          # the tags of its branches too (until it is migrated, CONVENTIONS.md#versions)
+          version=""
+          if [[ -f VERSION ]]; then
+            version="$(tr -d '[:space:]' 2> /dev/null < VERSION || true)"
+            if [[ ! "$version" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+              echo "::error file=VERSION,title=docker-publish::VERSION is the release in work, e.g. 3.1: '${version}'"
+              exit 1
+            fi
           fi
           image_repo="${IMAGE_REPO:-public.ecr.aws/zebrunner/${GITHUB_REPOSITORY#*/}}"
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
             # a release: the image is tagged <version>, a branch has no latest tag of it
-            if [[ "$GITHUB_REF_NAME" != "$version" ]]; then
+            if [[ -n "$version" && "$GITHUB_REF_NAME" != "$version" ]]; then
               echo "::error file=VERSION,title=docker-publish::the tag ${GITHUB_REF_NAME} is not the release in work of VERSION: '${version}'"
               exit 1
             fi
-            tag="$version"
+            if [[ -z "$version" && ! "$GITHUB_REF_NAME" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+              echo "::error title=docker-publish::the tag ${GITHUB_REF_NAME} is not a release: X.Y or X.Y.Z, e.g. 3.2 or 3.2.1"
+              exit 1
+            fi
+            tag="$GITHUB_REF_NAME"
             latest=""
           else
             # a branch: the commit is the version label of the image, its only tag is the latest one
-            tag="${version}-${GITHUB_REF_NAME}-${GITHUB_SHA::7}"
-            latest="${version}-${GITHUB_REF_NAME}-latest"
+            tag="${version:+${version}-}${GITHUB_REF_NAME}-${GITHUB_SHA::7}"
+            latest="${version:+${version}-}${GITHUB_REF_NAME}-latest"
           fi
           # shellcheck disable=SC2016 # $(PLATFORMS) is expanded by make
           platforms="$(make --no-print-directory -s -f Makefile -f - docker-publish-platforms \
@@ -220,6 +230,47 @@ jobs:
             echo "::error title=docker-publish::the tag ${GITHUB_REF_NAME} is not on a commit of main (${status}): a release is a merge into main"
             exit 1
           fi
+      - name: The release is newer than the releases before
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          # the version is the tag (CONVENTIONS.md#versions): greater than every release of the repository, so a typo
+          # or a way back is refused; a repository that still has VERSION releases its release in work
+          if [[ -f VERSION ]]; then
+            exit 0
+          fi
+          # greater <a> <b>: the version a is greater than b, a missing number is 0 (3.2 is 3.2.0)
+          greater() {
+            local IFS=. i x y
+            local -a a b
+            read -r -a a <<< "$1"
+            read -r -a b <<< "$2"
+            for ((i = 0; i < ${#a[@]} || i < ${#b[@]}; i++)); do
+              x=$((10#${a[i]:-0}))
+              y=$((10#${b[i]:-0}))
+              if ((x != y)); then
+                ((x > y))
+                return
+              fi
+            done
+            return 1
+          }
+          if ! refs="$(git ls-remote --tags --refs origin 2>&1)"; then
+            echo "::error title=docker-publish::the tags of the repository are not read: ${refs}"
+            exit 1
+          fi
+          # the releases are the tags of numbers only, the tag of this run is not one of them
+          newest=""
+          while read -r _ ref; do
+            release="${ref#refs/tags/}"
+            [[ "$release" =~ ^[0-9]+(\.[0-9]+)*$ && "$release" != "$GITHUB_REF_NAME" ]] || continue
+            if [[ -z "$newest" ]] || greater "$release" "$newest"; then
+              newest="$release"
+            fi
+          done <<< "$refs"
+          if [[ -n "$newest" ]] && ! greater "$GITHUB_REF_NAME" "$newest"; then
+            echo "::error title=docker-publish::the tag ${GITHUB_REF_NAME} is not greater than the release ${newest}: a release is a new version"
+            exit 1
+          fi
       - name: The push role
         id: role
         env:
@@ -273,7 +324,7 @@ jobs:
           list="${RUNNER_TEMP}/docker-context"
           if ! python3 "${dir}/.github/scripts/docker_context.py" > "$list" || ! context="$(git hash-object "$list")" \
             || ! workflow="$(git hash-object "${dir}/.github/workflows/docker-publish.yml" "${dir}/.github/scripts/docker_context.py")" \
-            || ! push="$(make --no-print-directory -n push VERSION="${VERSION}-${GITHUB_REF_NAME}-commit" \
+            || ! push="$(make --no-print-directory -n push VERSION="${VERSION:+${VERSION}-}${GITHUB_REF_NAME}-commit" \
               IMAGE_REPO="$IMAGE_REPO" PLATFORMS="$PLATFORMS" PUSH_OUTPUT=--push-output PUSH_CACHE=--push-cache)"; then
             echo "::warning title=docker-publish::the inputs of the image are not known"
             build "the inputs are not known"
@@ -549,6 +600,7 @@ jobs:
         env:
           IMAGE_REPO: ${{ needs.prepare.outputs.image-repo }}
           LATEST: ${{ needs.prepare.outputs.latest }}
+          VERSION: ${{ needs.prepare.outputs.version }}
           AWS_REGION: us-east-1
           AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
           AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
@@ -609,12 +661,18 @@ jobs:
           }
           referenced=()
           describe
-          # the tags of the branch: <version>-<branch>-<sha> and <version>-<branch>-latest of another version
+          # the tags of the branch: <branch>-<sha> and <version>-<branch>-<sha>; with VERSION (until the repository is
+          # migrated) also <version>-<branch>-latest of another version, without it they stay: the hosts may still take
+          # them, they are deleted by hand (README.md#migrate-a-repository)
           tags=()
           pick '.imageTags[]?'
           while read -r tag; do
-            if [[ "$tag" != "$LATEST" && "$tag" =~ ^[0-9]+(\.[0-9]+)*-(.+)-([0-9a-f]{7}|latest)$ \
-              && "${BASH_REMATCH[2]}" == "$GITHUB_REF_NAME" ]]; then
+            [[ "$tag" != "$LATEST" ]] || continue
+            if [[ "$tag" =~ ^[0-9]+(\.[0-9]+)*-(.+)-([0-9a-f]{7}|latest)$ && "${BASH_REMATCH[2]}" == "$GITHUB_REF_NAME" ]]; then
+              if [[ -n "$VERSION" || "${BASH_REMATCH[3]}" != latest ]]; then
+                tags+=("$tag")
+              fi
+            elif [[ -z "$VERSION" && "$tag" =~ ^(.+)-[0-9a-f]{7}$ && "${BASH_REMATCH[1]}" == "$GITHUB_REF_NAME" ]]; then
               tags+=("$tag")
             fi
           done < "${RUNNER_TEMP}/picked"
@@ -660,7 +718,7 @@ jobs:
               if [[ "$MOVED" == true ]]; then
                 echo "- \`${IMAGE}\` (${PLATFORMS//,/, }), the version label \`${TAG}\`"
               elif [[ "$CURRENT" == true ]]; then
-                label="${REVISION:+, the version label \`${VERSION}-${GITHUB_REF_NAME}-${REVISION::7}\`}"
+                label="${REVISION:+, the version label \`${VERSION:+${VERSION}-}${GITHUB_REF_NAME}-${REVISION::7}\`}"
                 echo "- \`${IMAGE}\` is the image of the same inputs${label}: the build is skipped"
               else
                 echo "- not published: ${GITHUB_REF_NAME} is at a newer commit"
