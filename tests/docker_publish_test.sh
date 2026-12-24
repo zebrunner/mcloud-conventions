@@ -40,14 +40,19 @@ EOF_PY
 
 mkdir -p "${WORK}/bin"
 record_stub sleep
-# git ls-remote: the tags of $TAGS (separated by spaces) with --tags, the head of the branch $HEAD_SHA otherwise; the
-# other commands are the ones of git
+# git ls-remote: the head of the branch $HEAD_SHA; the other commands are the ones of git
 real_git="$(command -v git)"
-stub git "if [[ \"\$1 \$2\" == 'ls-remote --tags' ]]; then
-  for tag in \$TAGS; do printf '%s\trefs/tags/%s\n' \"\$HEAD_SHA\" \"\$tag\"; done
-elif [[ \"\$1\" == ls-remote ]]; then printf '%s\trefs/heads/develop\n' \"\$HEAD_SHA\"; else exec '${real_git}' \"\$@\"; fi"
-# gh api: the status $STATUS of the compare, fails without it
+stub git "if [[ \"\$1\" == ls-remote ]]; then printf '%s\trefs/heads/develop\n' \"\$HEAD_SHA\"; else exec '${real_git}' \"\$@\"; fi"
+# gh api graphql: the latest release $LATEST through the filter of --jq (none without it, fails with LATEST=fail); gh
+# api: the status $STATUS of the compare, fails without it
 stub gh "(IFS='|'; echo \"gh|\$*\") >> '${WORK}/calls.log'
+if [[ \"\$1 \$2\" == 'api graphql' ]]; then
+  [[ \"\$LATEST\" != fail ]] || { echo 'HTTP 502: Bad Gateway' >&2; exit 1; }
+  while [[ \$# -gt 0 && \"\$1\" != --jq ]]; do shift; done
+  jq -n --arg tag \"\$LATEST\" '{data: {repository: {latestRelease: (if \$tag == \"\" then null else {tagName: \$tag} end)}}}' |
+    jq -r \"\$2\"
+  exit
+fi
 [[ -n \"\$STATUS\" ]] || { echo 'HTTP 404: Not Found' >&2; exit 1; }
 echo \"\$STATUS\""
 # docker: imagetools inspect finds the image with INSPECT=found, prints $RAW with INSPECT=raw, does not find it with
@@ -80,7 +85,7 @@ run() {
   : > "${WORK}/output"
   : > "${WORK}/summary"
   env PATH="${WORK}/bin:${PATH}" FAILURES=0 HEAD_SHA=abc1234def GITHUB_SHA=abc1234def GITHUB_REF=refs/heads/develop \
-    GITHUB_REF_NAME=develop GITHUB_REPOSITORY=zebrunner/x STATUS= INSPECT= RAW= TAGS= GITHUB_OUTPUT="${WORK}/output" RUNNER_TEMP="${WORK}/runner" \
+    GITHUB_REF_NAME=develop GITHUB_REPOSITORY=zebrunner/x STATUS= INSPECT= RAW= LATEST= GITHUB_OUTPUT="${WORK}/output" RUNNER_TEMP="${WORK}/runner" \
     GITHUB_STEP_SUMMARY="${WORK}/summary" GITHUB_EVENT_NAME=push GITHUB_RUN_ATTEMPT=1 \
     "$@" bash -e "${WORK}/${script}.sh" 2>&1
 }
@@ -182,27 +187,36 @@ done
 check_contains "a tag that is not a version: the error" \
   "::error title=docker-publish::the tag 3.2-rc1 is not a release: X.Y or X.Y.Z, e.g. 3.2 or 3.2.1" "$out"
 
-# newer <tag> <tags>: the step of the release newer than the releases before in ${WORK}/project
+# newer <tag> <latest release>: the step of the release newer than the releases before in ${WORK}/project
 newer() {
-  (cd "${WORK}/project" && run newer GITHUB_REF="refs/tags/$1" GITHUB_REF_NAME="$1" TAGS="$2")
+  (cd "${WORK}/project" && run newer GITHUB_REF="refs/tags/$1" GITHUB_REF_NAME="$1" LATEST="$2")
 }
 
 section "the release is newer than the releases before"
 out="$(newer 3.2 "")"
 check "the first release: the step succeeds" "0" "$?"
-out="$(newer 3.2 "v1 3.1 3.1.4 3.2 3.10-rc1")"
-check "greater than the releases: the step succeeds" "0" "$?"
-out="$(newer 3.10 "3.9.9")"
+check_contains "the latest release of the repository" "api|graphql|-f|owner=zebrunner|-f|name=x|" "$(calls gh)"
+out="$(newer 3.2 3.1.4)"
+check "greater than the latest release: the step succeeds" "0" "$?"
+out="$(newer 3.10 3.9.9)"
 check "the numbers are compared, not the text: the step succeeds" "0" "$?"
-out="$(newer 3.1.3 "3.1 3.1.4")"
-check "a version before the newest release: the step fails" "1" "$?"
-check_contains "a version before the newest release: the error" \
-  "::error title=docker-publish::the tag 3.1.3 is not greater than the release 3.1.4: a release is a new version" "$out"
-out="$(newer 3.1.0 "3.1")"
-check "the version of a release: the step fails" "1" "$?"
+out="$(newer 3.2 3.2)"
+check "the release of the tag itself (run again): the step succeeds" "0" "$?"
+out="$(newer 3.1.3 3.1.4)"
+check "a version before the latest release: the step fails" "1" "$?"
+check_contains "a version before the latest release: the error" \
+  "::error title=docker-publish::the tag 3.1.3 is not greater than the latest release 3.1.4: a release is a new version" "$out"
+out="$(newer 3.1.0 3.1)"
+check "the version of the latest release: the step fails" "1" "$?"
+out="$(newer 3.2 v3.1)"
+check "a latest release that is not a version: the step fails" "1" "$?"
+out="$(newer 3.2 fail)"
+check "the latest release is not read: the step fails" "1" "$?"
+check_contains "the latest release is not read: the error" \
+  "::error title=docker-publish::the latest release of the repository is not read: HTTP 502: Bad Gateway" "$out"
 echo 3.1 > "${WORK}/project/VERSION"
-out="$(newer 3.1 "3.2")"
-check "VERSION: the release in work, the step succeeds" "0" "$?"
+out="$(newer 3.1 3.2)"
+check "VERSION: the release in work, the step succeeds" "0|" "$?|$(calls gh)"
 
 # main <status of the compare>: the step of the commit of a release on main
 main() {

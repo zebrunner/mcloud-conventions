@@ -10,10 +10,11 @@
 #       uses: zebrunner/mcloud-conventions/.github/workflows/release.yml@v1
 #       with:
 #         image: ${{ needs.publish.outputs.image }}
-# The tag is the version, X.Y or X.Y.Z greater than every release before it, on a commit of main
-# (CONVENTIONS.md#versions); a repository that still has the file VERSION, the release in work, tags VERSION (until it
-# is migrated). The release gets the notes of the merged pull requests since the release before and the image, a repository without an
-# image (mcloud, mcloud-agent) gives none. An existing release is not changed (tests/release_test.sh).
+# The tag is the version, X.Y or X.Y.Z greater than the latest release (the GitHub release marked Latest), on a commit of
+# main (CONVENTIONS.md#versions); a repository that still has the file VERSION, the release in work, tags VERSION (until
+# it is migrated). The release gets the notes of the merged pull requests since the release before and the image, a
+# repository without an image (mcloud, mcloud-agent) gives none, and becomes the latest release. An existing release is
+# not changed (tests/release_test.sh).
 # The tag v1 is moved to a compatible change of this workflow, an incompatible one gets v2 (README.md).
 name: release
 
@@ -69,9 +70,11 @@ jobs:
             exit 1
           fi
       - name: The release is newer than the releases before
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          # the version is the tag (CONVENTIONS.md#versions): greater than every release of the repository, so a typo
-          # or a way back is refused; a repository that still has VERSION releases its release in work
+          # the version is the tag (CONVENTIONS.md#versions): greater than the latest release of the repository, so a
+          # typo or a way back is refused; a repository that still has VERSION releases its release in work
           if [[ -f VERSION ]]; then
             exit 0
           fi
@@ -91,21 +94,27 @@ jobs:
             done
             return 1
           }
-          if ! refs="$(git ls-remote --tags --refs origin 2>&1)"; then
-            echo "::error title=release::the tags of the repository are not read: ${refs}"
+          # the latest release is the GitHub release that GitHub marks Latest (published, not a draft, not a prerelease;
+          # the release job marks every release Latest): a tag without a GitHub release and an older release of an
+          # earlier numbering of higher numbers are not compared
+          # shellcheck disable=SC2016 # the variables of GraphQL
+          query='query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { latestRelease { tagName } } }'
+          if ! latest="$(gh api graphql -f owner="${GITHUB_REPOSITORY%/*}" -f name="${GITHUB_REPOSITORY#*/}" -f query="$query" \
+            --jq '.data.repository.latestRelease.tagName // ""' 2>&1)"; then
+            echo "::error title=release::the latest release of the repository is not read: ${latest}"
             exit 1
           fi
-          # the releases are the tags of numbers only, the tag of this run is not one of them
-          newest=""
-          while read -r _ ref; do
-            release="${ref#refs/tags/}"
-            [[ "$release" =~ ^[0-9]+(\.[0-9]+)*$ && "$release" != "$GITHUB_REF_NAME" ]] || continue
-            if [[ -z "$newest" ]] || greater "$release" "$newest"; then
-              newest="$release"
-            fi
-          done <<< "$refs"
-          if [[ -n "$newest" ]] && ! greater "$GITHUB_REF_NAME" "$newest"; then
-            echo "::error title=release::the tag ${GITHUB_REF_NAME} is not greater than the release ${newest}: a release is a new version"
+          # the first release, or the release of this tag (run again: its published image or release fails later)
+          if [[ -z "$latest" || "$latest" == "$GITHUB_REF_NAME" ]]; then
+            exit 0
+          fi
+          if [[ ! "$latest" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+            echo "::error title=release::the latest release ${latest} is not a version X.Y or X.Y.Z: set the release of the" \
+              "newest version as the latest one (Releases, Edit, Set as the latest release)"
+            exit 1
+          fi
+          if ! greater "$GITHUB_REF_NAME" "$latest"; then
+            echo "::error title=release::the tag ${GITHUB_REF_NAME} is not greater than the latest release ${latest}: a release is a new version"
             exit 1
           fi
       - name: The commit of the release is on main
@@ -139,8 +148,9 @@ jobs:
           else
             : > "$notes"
           fi
+          # the release is greater than the latest one (the step before): it becomes the latest release
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" \
-            --generate-notes --notes-file "$notes"
+            --latest --generate-notes --notes-file "$notes"
           {
             echo "### The release ${GITHUB_REF_NAME}"
             echo "- https://github.com/${GITHUB_REPOSITORY}/releases/tag/${GITHUB_REF_NAME}"
