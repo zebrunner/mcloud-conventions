@@ -10,8 +10,9 @@
 #       uses: zebrunner/mcloud-conventions/.github/workflows/release.yml@v1
 #       with:
 #         image: ${{ needs.publish.outputs.image }}
-# The tag is the file VERSION of the repository, the release in work, on a commit of main (CONVENTIONS.md#versions);
-# the release gets the notes of the merged pull requests since the release before and the image, a repository without an
+# The tag is the version, X.Y or X.Y.Z greater than every release before it, on a commit of main
+# (CONVENTIONS.md#versions); a repository that still has the file VERSION, the release in work, tags VERSION (until it
+# is migrated). The release gets the notes of the merged pull requests since the release before and the image, a repository without an
 # image (mcloud, mcloud-agent) gives none. An existing release is not changed (tests/release_test.sh).
 # The tag v1 is moved to a compatible change of this workflow, an incompatible one gets v2 (README.md).
 name: release
@@ -37,7 +38,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: The tag is the release in work
+      - name: The tag is the version of the release
         env:
           IMAGE: ${{ inputs.image }}
         run: |
@@ -45,17 +46,66 @@ jobs:
             echo "::error title=release::${GITHUB_REF} is not a tag of git"
             exit 1
           fi
-          version="$(tr -d '[:space:]' 2> /dev/null < VERSION || true)"
-          if [[ ! "$version" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
-            echo "::error file=VERSION,title=release::VERSION is the release in work, e.g. 3.1: '${version}'"
-            exit 1
-          fi
-          if [[ "$GITHUB_REF_NAME" != "$version" ]]; then
-            echo "::error file=VERSION,title=release::the tag ${GITHUB_REF_NAME} is not the release in work of VERSION: '${version}'"
-            exit 1
+          if [[ -f VERSION ]]; then
+            # the release in work of a repository that still has VERSION (until it is migrated, CONVENTIONS.md#versions)
+            version="$(tr -d '[:space:]' 2> /dev/null < VERSION || true)"
+            if [[ ! "$version" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+              echo "::error file=VERSION,title=release::VERSION is the release in work, e.g. 3.1: '${version}'"
+              exit 1
+            fi
+            if [[ "$GITHUB_REF_NAME" != "$version" ]]; then
+              echo "::error file=VERSION,title=release::the tag ${GITHUB_REF_NAME} is not the release in work of VERSION: '${version}'"
+              exit 1
+            fi
+          else
+            version="$GITHUB_REF_NAME"
+            if [[ ! "$version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+              echo "::error title=release::the tag ${version} is not a release: X.Y or X.Y.Z, e.g. 3.2 or 3.2.1"
+              exit 1
+            fi
           fi
           if [[ -n "$IMAGE" && "$IMAGE" != *":${version}" ]]; then
             echo "::error title=release::the image ${IMAGE} is not the one of the release ${version}"
+            exit 1
+          fi
+      - name: The release is newer than the releases before
+        run: |
+          # the version is the tag (CONVENTIONS.md#versions): greater than every release of the repository, so a typo
+          # or a way back is refused; a repository that still has VERSION releases its release in work
+          if [[ -f VERSION ]]; then
+            exit 0
+          fi
+          # greater <a> <b>: the version a is greater than b, a missing number is 0 (3.2 is 3.2.0)
+          greater() {
+            local IFS=. i x y
+            local -a a b
+            read -r -a a <<< "$1"
+            read -r -a b <<< "$2"
+            for ((i = 0; i < ${#a[@]} || i < ${#b[@]}; i++)); do
+              x=$((10#${a[i]:-0}))
+              y=$((10#${b[i]:-0}))
+              if ((x != y)); then
+                ((x > y))
+                return
+              fi
+            done
+            return 1
+          }
+          if ! refs="$(git ls-remote --tags --refs origin 2>&1)"; then
+            echo "::error title=release::the tags of the repository are not read: ${refs}"
+            exit 1
+          fi
+          # the releases are the tags of numbers only, the tag of this run is not one of them
+          newest=""
+          while read -r _ ref; do
+            release="${ref#refs/tags/}"
+            [[ "$release" =~ ^[0-9]+(\.[0-9]+)*$ && "$release" != "$GITHUB_REF_NAME" ]] || continue
+            if [[ -z "$newest" ]] || greater "$release" "$newest"; then
+              newest="$release"
+            fi
+          done <<< "$refs"
+          if [[ -n "$newest" ]] && ! greater "$GITHUB_REF_NAME" "$newest"; then
+            echo "::error title=release::the tag ${GITHUB_REF_NAME} is not greater than the release ${newest}: a release is a new version"
             exit 1
           fi
       - name: The commit of the release is on main
