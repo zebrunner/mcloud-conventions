@@ -1,6 +1,7 @@
 #!/bin/bash
 # Tests of shared/tests/release.sh (make release) with a local origin and a gh stub: the version is X.Y or X.Y.Z and
-# greater than the releases of origin, a repository with VERSION and an existing branch are refused; the branch
+# greater than the latest release of the repository (the GitHub release marked Latest, not the higher tags without a
+# release) and not a tag of origin yet, a repository with VERSION and an existing branch are refused; the branch
 # release-<version> of develop with main merged into it (the conflicts take the side of develop), the pins of the hook
 # committed, pushed with the pull request into main; nothing is pushed when the hook fails or there is nothing to
 # release; the checkout is not changed and the worktree is removed.
@@ -8,9 +9,11 @@ source "$(dirname "$0")/lib.sh"
 cd "$REPO" || exit 1
 
 require_cmd git
+require_cmd jq
 SCRIPT="${REPO}/shared/tests/release.sh"
 
 # gh: pr create writes its body into ${WORK}/body and prints the URL of the pull request 7 (fails with CREATE=fail), api
+# graphql prints the latest release $LATEST through the filter of --jq (none without it, fails with LATEST=fail), api
 # of the rules of main prints $QUEUE (fails without it)
 stub gh "args=()
 for arg in \"\$@\"; do
@@ -26,6 +29,12 @@ case \"\$1 \$2\" in
   done
   [[ \"\$CREATE\" != fail ]] || { echo 'GraphQL: Resource not accessible' >&2; exit 1; }
   echo https://github.com/zebrunner/x/pull/7
+  ;;
+'api graphql')
+  [[ \"\$LATEST\" != fail ]] || { echo 'HTTP 502: Bad Gateway' >&2; exit 1; }
+  while [[ \$# -gt 0 && \"\$1\" != --jq ]]; do shift; done
+  jq -n --arg tag \"\$LATEST\" '{data: {repository: {latestRelease: (if \$tag == \"\" then null else {tagName: \$tag} end)}}}' |
+    jq -r \"\$2\"
   ;;
 'api '*)
   [[ -n \"\$QUEUE\" ]] || { echo 'HTTP 404: Not Found' >&2; exit 1; }
@@ -88,7 +97,7 @@ run() {
   local version="$1"
   shift
   reset_calls
-  env PATH="${WORK}/bin:${PATH}" CREATE= QUEUE=0 "$@" bash "$SCRIPT" ${version:+"$version"} 2>&1
+  env PATH="${WORK}/bin:${PATH}" CREATE= QUEUE=0 LATEST= "$@" bash "$SCRIPT" ${version:+"$version"} 2>&1
 }
 
 # remote <ref>: the commit of the ref of origin, empty without it
@@ -108,14 +117,31 @@ for version in "" 3 3.2.1.1 v3.2 3.2-rc1; do
   check "'${version}': refused" "1" "$?"
 done
 check_contains "not a version: the error" "release: VERSION=3.2-rc1 is not a release: X.Y or X.Y.Z, e.g. 3.2 or 3.2.1" "$out"
-git push --quiet origin HEAD:refs/tags/3.1.4 HEAD:refs/tags/3.1 HEAD:refs/tags/v1 HEAD:refs/tags/3.9-rc1 2> /dev/null
 for version in 3.1.4 3.1.3 3.0 3.1.4; do
-  out="$(run "$version")"
-  check "${version} after the release 3.1.4: refused" "1" "$?"
+  out="$(run "$version" LATEST=3.1.4)"
+  check "${version} after the latest release 3.1.4: refused" "1" "$?"
 done
-check_contains "not greater: the error" "release: 3.1.4 is not greater than the release 3.1.4: a release is a new version" "$out"
+check_contains "not greater: the error" "release: 3.1.4 is not greater than the latest release 3.1.4: a release is a new version" "$out"
 check "not greater: no branch" "" "$(remote refs/heads/release-3.1.4)"
-check "not greater: no pull request" "" "$(calls gh)"
+check "not greater: the latest release of the repository" \
+  "api|graphql|-f|owner=zebrunner|-f|name=x|-f|query=query(\$owner: String!, \$name: String!) { repository(owner: \$owner, name: \$name) { latestRelease { tagName } } }|--jq|.data.repository.latestRelease.tagName // \"\"" \
+  "$(calls gh)"
+out="$(run 3.2 LATEST=v3.1)"
+check "a latest release that is not a version: refused" "1" "$?"
+check_contains "a latest release that is not a version: the error" \
+  "release: the latest release v3.1 of zebrunner/x is not a version X.Y or X.Y.Z" "$out"
+out="$(run 3.2 LATEST=fail)"
+check "the latest release is not read: refused" "1" "$?"
+check_contains "the latest release is not read: the error" "release: the latest release of zebrunner/x is not read" "$out"
+# a tag of numbers without a GitHub release above the latest release (e.g. of an earlier numbering): not compared, but
+# its version is not a new tag
+git push --quiet origin HEAD:refs/tags/3.5.1 2> /dev/null
+out="$(run 3.5.1 LATEST=3.1.4)"
+check "a tag of origin without a release: refused" "1" "$?"
+check_contains "a tag of origin without a release: the error" \
+  "release: the tag 3.5.1 is on origin already: a release is a new tag, take a greater version" "$out"
+check "a tag of origin without a release: no branch" "" "$(remote refs/heads/release-3.5.1)"
+check "not greater, a tag of origin: no pull request" "" "$(calls gh | grep '^pr')"
 
 section "a repository with VERSION"
 on develop "the release in work" "VERSION=3.2"
@@ -126,9 +152,10 @@ check_contains "the error" "release: develop has VERSION: the repository release
 section "a release of develop"
 setup
 on develop "b" "b.txt=b"
+git push --quiet origin HEAD:refs/tags/3.1.4 HEAD:refs/tags/3.5.1 2> /dev/null
 head="$(git rev-parse HEAD)"
-out="$(run 3.2)"
-check "the script succeeds" "0" "$?"
+out="$(run 3.2 LATEST=3.1.4)"
+check "after the latest release 3.1.4, below a tag 3.5.1 without a release: the script succeeds" "0" "$?"
 check "the branch is the head of develop: main has nothing else" "$(remote refs/heads/develop)" "$(remote refs/heads/release-3.2)"
 check "the pull request into main" "pr|create|--repo|zebrunner/x|--base|main|--head|release-3.2|--title|release: 3.2" \
   "$(calls gh | grep '^pr')"
@@ -153,7 +180,7 @@ on develop "b" "b.txt=b" "tests/attest-macos.sh=#"
 out="$(run 3.2.1 QUEUE=1)"
 check "the script succeeds" "0" "$?"
 check "the merge queue is looked up" "api|repos/zebrunner/x/rules/branches/main|--jq|[.[] | select(.type == \"merge_queue\")] | length" \
-  "$(calls gh | grep '^api')"
+  "$(calls gh | grep '^api|repos')"
 check_contains "a merge queue: gh pr merge without --merge" "1. CI of the pull request passes; gh pr merge 7 (no" "$out"
 check_contains "the attestation of the tag" "3. make attest-macos REF=3.2.1 when the macOS tests of the tag wait for the runner" "$out"
 

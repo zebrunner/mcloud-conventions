@@ -1,12 +1,13 @@
 #!/bin/bash
-# Tests of the scripts of .github/workflows/release.yml, run with gh and git stubs: the tag of git is a version X.Y or
-# X.Y.Z greater than every release before it, or the release in work of VERSION in a repository that still has it (and
-# the image is the one of the release), the commit of the tag is on main, the GitHub release with the image before the
-# generated notes, an existing release is not changed.
+# Tests of the scripts of .github/workflows/release.yml, run with a gh stub: the tag of git is a version X.Y or X.Y.Z
+# greater than the latest release (the GitHub release marked Latest), or the release in work of VERSION in a repository
+# that still has it (and the image is the one of the release), the commit of the tag is on main, the GitHub release with
+# the image before the generated notes becomes the latest one, an existing release is not changed.
 source "$(dirname "$0")/lib.sh"
 cd "$REPO" || exit 1
 
 python3 -c 'import yaml' 2> /dev/null || skip "requires python3 with PyYAML (tests/requirements-lint.txt)"
+require_cmd jq
 
 # the scripts of the steps: ${WORK}/<script>.sh
 python3 - "$WORK" << 'EOF_PY'
@@ -25,10 +26,17 @@ for name, script in [
         out.write(next(step["run"] for step in steps if step.get("name") == name))
 EOF_PY
 
-# gh: api prints the status $STATUS of the compare (fails without it), release view finds the release with
+# gh: api graphql prints the latest release $LATEST through the filter of --jq (none without it, fails with
+# LATEST=fail), api prints the status $STATUS of the compare (fails without it), release view finds the release with
 # EXISTS=true, release create succeeds unless CREATE=fail; the notes file of release create is copied to ${WORK}/notes
 stub gh "(IFS='|'; echo \"gh|\$*\") >> '${WORK}/calls.log'
 case \"\$1 \$2\" in
+'api graphql')
+  [[ \"\$LATEST\" != fail ]] || { echo 'HTTP 502: Bad Gateway' >&2; exit 1; }
+  while [[ \$# -gt 0 && \"\$1\" != --jq ]]; do shift; done
+  jq -n --arg tag \"\$LATEST\" '{data: {repository: {latestRelease: (if \$tag == \"\" then null else {tagName: \$tag} end)}}}' |
+    jq -r \"\$2\"
+  ;;
 'api '*)
   [[ -n \"\$STATUS\" ]] || { echo 'HTTP 404: Not Found' >&2; exit 1; }
   echo \"\$STATUS\"
@@ -45,10 +53,6 @@ case \"\$1 \$2\" in
   [[ \"\$CREATE\" != fail ]] || { echo 'HTTP 422: Validation Failed' >&2; exit 1; }
   ;;
 esac"
-# git ls-remote --tags --refs origin: the tags of $TAGS (separated by spaces), fails with TAGS=fail
-stub git "(IFS='|'; echo \"git|\$*\") >> '${WORK}/calls.log'
-[[ \"\$TAGS\" != fail ]] || { echo 'fatal: unable to access the repository' >&2; exit 128; }
-for tag in \$TAGS; do printf '%s\trefs/tags/%s\n' 0123456789abcdef0123456789abcdef01234567 \"\$tag\"; done"
 mkdir -p "${WORK}/project"
 
 # run <script> <env...>: runs the script of a step in ${WORK}/project with the stubs and the variables of GitHub of the
@@ -64,7 +68,7 @@ run() {
   [[ "$OLD" != true ]] || echo 3.1 > "${WORK}/project/VERSION"
   (cd "${WORK}/project" && env PATH="${WORK}/bin:${PATH}" GITHUB_REF=refs/tags/3.1 GITHUB_REF_NAME=3.1 \
     GITHUB_SHA=abc1234def GITHUB_REPOSITORY=zebrunner/x RUNNER_TEMP="${WORK}/runner" \
-    GITHUB_STEP_SUMMARY="${WORK}/summary" IMAGE= STATUS= EXISTS= CREATE= TAGS= "$@" bash -e "${WORK}/${script}.sh" 2>&1)
+    GITHUB_STEP_SUMMARY="${WORK}/summary" IMAGE= STATUS= EXISTS= CREATE= LATEST= "$@" bash -e "${WORK}/${script}.sh" 2>&1)
 }
 
 section "the tag is the version of the release"
@@ -105,40 +109,48 @@ out="$(cd "${WORK}/project" && printf '3.1\n3.2\n' > VERSION && env GITHUB_REF=r
 check "a VERSION of two lines: the step fails" "1" "$?"
 check_contains "a VERSION of two lines: the error" \
   "::error file=VERSION,title=release::the tag 3.1 is not the release in work of VERSION: '3.13.2'" "$out"
-out="$(run newer TAGS='3.2 3.1.5')"
-check "VERSION: the tags of the releases are not read" "0|" "$?|$(calls git)"
+out="$(run newer LATEST=3.2)"
+check "VERSION: the latest release is not read" "0|" "$?|$(calls gh)"
 OLD=""
 
-# newer <tag> <tags>: the step of the release newer than the releases before for the tag
+# newer <tag> <latest release>: the step of the release newer than the releases before for the tag
 newer() {
-  run newer GITHUB_REF="refs/tags/$1" GITHUB_REF_NAME="$1" TAGS="$2"
+  run newer GITHUB_REF="refs/tags/$1" GITHUB_REF_NAME="$1" LATEST="$2"
 }
 
 section "the release is newer than the releases before"
 out="$(newer 3.1 "")"
 check "the first release: the step succeeds" "0" "$?"
-check "the tags of the repository" "ls-remote|--tags|--refs|origin" "$(calls git)"
-out="$(newer 3.2 "v1 2.0 3.1 3.1.4 2.10 3.1-rc1 3.2")"
-check "a minor after the releases of numbers, the tag itself and the other tags left out: the step succeeds" "0" "$?"
-out="$(newer 3.1.5 "3.1 3.1.4 3.0.9")"
+check "the latest release of the repository" \
+  "api|graphql|-f|owner=zebrunner|-f|name=x|-f|query=query(\$owner: String!, \$name: String!) { repository(owner: \$owner, name: \$name) { latestRelease { tagName } } }|--jq|.data.repository.latestRelease.tagName // \"\"" \
+  "$(calls gh)"
+out="$(newer 3.2 3.1.4)"
+check "a minor after the latest release: the step succeeds" "0" "$?"
+out="$(newer 3.1.5 3.1.4)"
 check "a patch: the step succeeds" "0" "$?"
-out="$(newer 3.10 "3.9.9 3.2")"
+out="$(newer 3.10 3.9.9)"
 check "the numbers are compared, not the text: the step succeeds" "0" "$?"
-out="$(newer 4.0 "3 2.99")"
+out="$(newer 4.0 2.99)"
 check "a major: the step succeeds" "0" "$?"
-out="$(newer 3.1.3 "3.1 3.1.4 3.0.9")"
-check "a version before the newest release: the step fails" "1" "$?"
-check_contains "a version before the newest release: the error" \
-  "::error title=release::the tag 3.1.3 is not greater than the release 3.1.4: a release is a new version" "$out"
-out="$(newer 3.2.0 "3.1 3.2")"
-check "the version of a release, 3.2.0 is 3.2: the step fails" "1" "$?"
-check_contains "the version of a release: the error" "the tag 3.2.0 is not greater than the release 3.2" "$out"
-out="$(newer 3.9 "3.10 3.08")"
+out="$(newer 3.1 3.1)"
+check "the release of the tag itself (run again): the step succeeds" "0" "$?"
+out="$(newer 3.1.3 3.1.4)"
+check "a version before the latest release: the step fails" "1" "$?"
+check_contains "a version before the latest release: the error" \
+  "::error title=release::the tag 3.1.3 is not greater than the latest release 3.1.4: a release is a new version" "$out"
+out="$(newer 3.2.0 3.2)"
+check "the version of the latest release, 3.2.0 is 3.2: the step fails" "1" "$?"
+check_contains "the version of the latest release: the error" "the tag 3.2.0 is not greater than the latest release 3.2" "$out"
+out="$(newer 3.9 3.10)"
 check "3.9 is before 3.10: the step fails" "1" "$?"
+out="$(newer 3.2 v3.1)"
+check "a latest release that is not a version: the step fails" "1" "$?"
+check_contains "a latest release that is not a version: the error" \
+  "::error title=release::the latest release v3.1 is not a version X.Y or X.Y.Z: set the release of the newest version as the latest one" "$out"
 out="$(newer 3.2 fail)"
-check "the tags are not read: the step fails" "1" "$?"
-check_contains "the tags are not read: the error" \
-  "::error title=release::the tags of the repository are not read: fatal: unable to access the repository" "$out"
+check "the latest release is not read: the step fails" "1" "$?"
+check_contains "the latest release is not read: the error" \
+  "::error title=release::the latest release of the repository is not read: HTTP 502: Bad Gateway" "$out"
 
 section "the commit of the release is on main"
 out="$(run main STATUS=identical)"
@@ -160,9 +172,9 @@ check_contains "the compare fails: the error" \
 section "the GitHub release"
 out="$(run release IMAGE=public.ecr.aws/zebrunner/x:3.1)"
 check "the step succeeds" "0" "$?"
-check "the release of the tag with the generated notes" \
+check "the latest release of the tag with the generated notes" \
   "release|view|3.1|--repo|zebrunner/x|--json|tagName
-release|create|3.1|--repo|zebrunner/x|--verify-tag|--title|3.1|--generate-notes|--notes-file|${WORK}/runner/notes.md" \
+release|create|3.1|--repo|zebrunner/x|--verify-tag|--title|3.1|--latest|--generate-notes|--notes-file|${WORK}/runner/notes.md" \
   "$(calls gh)"
 check "the image before the generated notes" "The image: \`public.ecr.aws/zebrunner/x:3.1\`" "$(cat "${WORK}/notes" 2> /dev/null)"
 check_contains "the release in the job summary" "https://github.com/zebrunner/x/releases/tag/3.1" "$(cat "${WORK}/summary")"

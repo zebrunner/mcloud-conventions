@@ -27,9 +27,9 @@
 # this workflow is an annotation of the latest tag; when the latest tag has the key of the commit, the build, the merge
 # and the deletion are skipped and the latest tag stays the image of the commit that changed the inputs last (its
 # version label). A manual or a scheduled run, a re-run and a release always build.
-# A tag of git is a release (CONVENTIONS.md#versions): the tag is X.Y or X.Y.Z, greater than every release before it
-# (VERSION with VERSION), and its commit is on main, the image is <version>, no latest tag is moved and nothing is
-# deleted; an image of the release that is published already is never overwritten. The login uses the push role of the
+# A tag of git is a release (CONVENTIONS.md#versions): the tag is X.Y or X.Y.Z, greater than the latest release (the
+# GitHub release marked Latest; VERSION with VERSION), and its commit is on main, the image is <version>, no latest tag
+# is moved and nothing is deleted; an image of the release that is published already is never overwritten. The login uses the push role of the
 # repository, github-actions-ecr-push-<the name of the GitHub repository>: it can push and delete only the images of its
 # repository and only from this workflow at v1 on develop or on a tag of git (README.md#the-push-to-publicecraws).
 # The tag v1 is moved to a compatible change of this workflow, an incompatible one gets v2 (README.md).
@@ -232,9 +232,11 @@ jobs:
           fi
       - name: The release is newer than the releases before
         if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          # the version is the tag (CONVENTIONS.md#versions): greater than every release of the repository, so a typo
-          # or a way back is refused; a repository that still has VERSION releases its release in work
+          # the version is the tag (CONVENTIONS.md#versions): greater than the latest release of the repository, so a
+          # typo or a way back is refused; a repository that still has VERSION releases its release in work
           if [[ -f VERSION ]]; then
             exit 0
           fi
@@ -254,21 +256,27 @@ jobs:
             done
             return 1
           }
-          if ! refs="$(git ls-remote --tags --refs origin 2>&1)"; then
-            echo "::error title=docker-publish::the tags of the repository are not read: ${refs}"
+          # the latest release is the GitHub release that GitHub marks Latest (published, not a draft, not a prerelease;
+          # the release job marks every release Latest): a tag without a GitHub release and an older release of an
+          # earlier numbering of higher numbers are not compared
+          # shellcheck disable=SC2016 # the variables of GraphQL
+          query='query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { latestRelease { tagName } } }'
+          if ! latest="$(gh api graphql -f owner="${GITHUB_REPOSITORY%/*}" -f name="${GITHUB_REPOSITORY#*/}" -f query="$query" \
+            --jq '.data.repository.latestRelease.tagName // ""' 2>&1)"; then
+            echo "::error title=docker-publish::the latest release of the repository is not read: ${latest}"
             exit 1
           fi
-          # the releases are the tags of numbers only, the tag of this run is not one of them
-          newest=""
-          while read -r _ ref; do
-            release="${ref#refs/tags/}"
-            [[ "$release" =~ ^[0-9]+(\.[0-9]+)*$ && "$release" != "$GITHUB_REF_NAME" ]] || continue
-            if [[ -z "$newest" ]] || greater "$release" "$newest"; then
-              newest="$release"
-            fi
-          done <<< "$refs"
-          if [[ -n "$newest" ]] && ! greater "$GITHUB_REF_NAME" "$newest"; then
-            echo "::error title=docker-publish::the tag ${GITHUB_REF_NAME} is not greater than the release ${newest}: a release is a new version"
+          # the first release, or the release of this tag (run again: its published image or release fails later)
+          if [[ -z "$latest" || "$latest" == "$GITHUB_REF_NAME" ]]; then
+            exit 0
+          fi
+          if [[ ! "$latest" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+            echo "::error title=docker-publish::the latest release ${latest} is not a version X.Y or X.Y.Z: set the release of the" \
+              "newest version as the latest one (Releases, Edit, Set as the latest release)"
+            exit 1
+          fi
+          if ! greater "$GITHUB_REF_NAME" "$latest"; then
+            echo "::error title=docker-publish::the tag ${GITHUB_REF_NAME} is not greater than the latest release ${latest}: a release is a new version"
             exit 1
           fi
       - name: The push role
